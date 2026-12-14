@@ -487,8 +487,25 @@ func bothVerdicts(t *testing.T) reviewerScript {
 
 func TestStalledReviewerGetsAnotherChanceWithinTheBudget(t *testing.T) {
 	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "300ms"}
-	scripts := []reviewerScript{{silent: true}, bothVerdicts(t)}
-	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	scripts := []reviewerScript{{silent: true}, {silent: true}, bothVerdicts(t)}
+	fake, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	if len(fake.requests) != 3 {
+		t.Fatalf("reviewer calls = %d, want 3", len(fake.requests))
+	}
+	first := fake.requests[0]
+	if first.Headers.Get("X-Session-Id") != "" {
+		t.Fatal("initial review must keep the original routing")
+	}
+	second := fake.requests[1].Headers.Get("X-Session-Id")
+	third := fake.requests[2].Headers.Get("X-Session-Id")
+	if second == "" || third == "" || second == third {
+		t.Fatal("overlapping attempts must use distinct routing sessions")
+	}
+	for _, req := range fake.requests[1:] {
+		if string(req.Body) != string(first.Body) || req.HostCallbackID != first.HostCallbackID || req.Model != first.Model {
+			t.Fatal("overlapping attempt changed the review or callback")
+		}
+	}
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
 }
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -119,9 +121,10 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 		body := r.requestBody(pending, prevText)
 		// Capture so a late worker never reads callHost after it is swapped.
 		host := callHost
+		hedge := live > 0
 		opened++
 		live++
-		go func() { done <- r.callOnce(host, body, callbackID) }()
+		go func() { done <- r.callOnce(host, body, callbackID, hedge) }()
 	}
 	open()
 loop:
@@ -255,11 +258,17 @@ func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
 }
 
 // host.model has no cancel; a call left running after the review ends finishes on its own.
-func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID string) reviewOutcome {
+func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID string, hedge bool) reviewOutcome {
+	var headers http.Header
+	if hedge {
+		// A pending review has no failure signal to release the host's session affinity.
+		headers = make(http.Header)
+		headers.Set("X-Session-Id", rand.Text())
+	}
 	raw, errCall := host(pluginabi.MethodHostModelExecute, struct {
 		pluginapi.HostModelExecutionRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
-	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, callbackID})
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body, Headers: headers}, callbackID})
 	var resp pluginapi.HostModelExecutionResponse
 	if errCall == nil {
 		errCall = json.Unmarshal(raw, &resp)
