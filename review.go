@@ -106,6 +106,11 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	}
 	// Clamp before the increment so an absurd maxRetries cannot overflow.
 	attempts := min(max(maxRetries, 0), reviewerMaxAttempts-1) + 1
+	providers := r.cfg.ReviewerProviders
+	limit := attempts
+	if len(providers) > 0 {
+		limit = min(limit, len(providers))
+	}
 	out := map[string]verdict{}
 	pending := uses
 	prevText := ""
@@ -121,10 +126,14 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 		body := r.requestBody(pending, prevText)
 		// Capture so a late worker never reads callHost after it is swapped.
 		host := callHost
+		provider := ""
+		if len(providers) > 0 {
+			provider = providers[opened]
+		}
 		hedge := live > 0
 		opened++
 		live++
-		go func() { done <- r.callOnce(host, body, callbackID, hedge) }()
+		go func() { done <- r.callOnce(host, body, callbackID, provider, hedge) }()
 	}
 	open()
 loop:
@@ -135,17 +144,28 @@ loop:
 			break
 		}
 		// Exhausted openings with nothing in flight keep the filled "error"; only the deadline marks "timeout".
-		if live == 0 && opened == attempts {
+		if live == 0 && opened == limit {
 			break
 		}
 		// Split what is left across the attempts still available.
-		share := left / time.Duration(attempts-opened+1)
+		share := left
+		if opened < limit {
+			// Keep the first retry on schedule even with fewer providers than attempts.
+			share = left / time.Duration(attempts-opened+1)
+		}
 		select {
 		case o := <-done:
 			live--
 			if o.err != nil {
 				lastErr = o.err
 				reason = failureReason(o.err)
+				if len(providers) > 0 && retryableReviewError(o.err, reason) && (live > 0 || opened < limit) {
+					reason = ""
+					if opened < limit {
+						open()
+					}
+					continue
+				}
 				// An unroutable model answers unsupported only before any reply; a later one keeps the verdicts.
 				if reason == "" && !consumed {
 					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err, nil)
@@ -177,11 +197,11 @@ loop:
 			}
 			pending, prevText = next, text
 			rescued = true
-			if opened < attempts {
+			if opened < limit {
 				open()
 			}
 		case <-time.After(share):
-			if opened < attempts {
+			if opened < limit {
 				open()
 			}
 		}
@@ -258,7 +278,7 @@ func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
 }
 
 // host.model has no cancel; a call left running after the review ends finishes on its own.
-func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID string, hedge bool) reviewOutcome {
+func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID, provider string, hedge bool) reviewOutcome {
 	var headers http.Header
 	if hedge {
 		// A pending review has no failure signal to release the host's session affinity.
@@ -268,7 +288,7 @@ func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body 
 	raw, errCall := host(pluginabi.MethodHostModelExecute, struct {
 		pluginapi.HostModelExecutionRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
-	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body, Headers: headers}, callbackID})
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body, Headers: headers, ForcedProvider: provider}, callbackID})
 	var resp pluginapi.HostModelExecutionResponse
 	if errCall == nil {
 		errCall = json.Unmarshal(raw, &resp)
@@ -324,6 +344,21 @@ func verdictFor(raw json.RawMessage) verdict {
 		return verdict{Type: "evaluated", Outcome: "not_flagged"}
 	}
 	return verdict{Type: "evaluated", Outcome: "flagged", Explanation: &text}
+}
+
+func retryableReviewError(err error, reason string) bool {
+	if reason == "timeout" {
+		return true
+	}
+	var e *pluginabi.Error
+	if reason != "error" || !errors.As(err, &e) {
+		return false
+	}
+	switch e.HTTPStatus {
+	case 401, 408, 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
 }
 
 // failureReason maps a failed reviewer call to its reason, or "" when CPA cannot route the reviewer model.

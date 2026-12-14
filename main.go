@@ -86,6 +86,7 @@ var (
 
 type pluginConfig struct {
 	ClassifierModel          string        `yaml:"classifier_model"`
+	ReviewerProviders        []string      `yaml:"reviewer_providers"`
 	ClassifierPrompt         string        `yaml:"classifier_prompt"`
 	TranscriptCharBudget     int           `yaml:"transcript_char_budget"`
 	TranscriptEntryCharLimit int           `yaml:"transcript_entry_char_limit"`
@@ -208,6 +209,15 @@ func configure(raw []byte) error {
 		return errUnmarshal
 	}
 	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
+	seen := make(map[string]bool)
+	for i, provider := range cfg.ReviewerProviders {
+		provider = strings.ToLower(strings.TrimSpace(provider))
+		if provider == "" || seen[provider] {
+			return errors.New("reviewer_providers requires distinct non-empty provider names")
+		}
+		seen[provider] = true
+		cfg.ReviewerProviders[i] = provider
+	}
 	cfg.ClassifierPrompt = strings.TrimSpace(cfg.ClassifierPrompt)
 	cfg.TranscriptCharBudget = positiveOr(cfg.TranscriptCharBudget, defaultTranscriptCharBudget)
 	cfg.TranscriptEntryCharLimit = positiveOr(cfg.TranscriptEntryCharLimit, defaultTranscriptEntryCharLimit)
@@ -236,6 +246,7 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
+				{Name: "reviewer_providers", Type: pluginapi.ConfigFieldTypeArray, Description: "Ordered provider keys for the reviewer model. Each is tried at most once per review. Empty uses gateway routing."},
 				{Name: "classifier_prompt", Type: pluginapi.ConfigFieldTypeString, Description: "Replaces the reviewer's policy; the reply format is always appended."},
 				{Name: "transcript_char_budget", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptCharBudget, Description: "Characters of conversation the reviewer reads."},
 				{Name: "transcript_entry_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptEntryCharLimit, Description: "Characters kept from each message, earlier tool call and compaction summary."},

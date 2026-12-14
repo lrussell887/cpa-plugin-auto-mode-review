@@ -467,3 +467,12 @@ func TestNonNumericTranscriptLimitsFailConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidReviewerProviders(t *testing.T) {
+	for _, providers := range [][]string{{"alpha", " ALPHA "}, {" "}} {
+		request := registerRequest(t, map[string]any{"classifier_model": "reviewer", "reviewer_providers": providers})
+		if _, err := handleMethod(pluginabi.MethodPluginRegister, request); err == nil {
+			t.Fatalf("accepted invalid providers %v", providers)
+		}
+	}
+}

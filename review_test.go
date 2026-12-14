@@ -606,3 +606,33 @@ func TestAbsurdMaxRetriesClampsAttempts(t *testing.T) {
 		t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), reviewerMaxAttempts)
 	}
 }
+
+func TestReviewerProviderFailover(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_providers": []string{"alpha", "beta"}, "reviewer_timeout": "300ms"}
+	deny := answer(t, `{"verdicts":{"call_ls":{"flagged":true,"explanation":"denied"}}}`)
+	for _, tc := range []struct {
+		name      string
+		scripts   []reviewerScript
+		providers []string
+		want      toolVerdict
+	}{
+		{"stall", []reviewerScript{{silent: true}, deny}, []string{"alpha", "beta"}, flagged("denied")},
+		{"denial", []reviewerScript{deny}, []string{"alpha"}, flagged("denied")},
+		{"overload", []reviewerScript{{err: hostError(503, "unavailable")}, deny}, []string{"alpha", "beta"}, flagged("denied")},
+		{"refusal", []reviewerScript{{err: hostError(400, "invalid_request_error content_policy_violation")}}, []string{"alpha"}, failed("refused")},
+		{"both stalled", []reviewerScript{{silent: true}, {silent: true}}, []string{"alpha", "beta"}, failed("timeout")},
+		{"both down", []reviewerScript{{err: hostError(503, "unavailable")}, {err: hostError(503, "unavailable")}}, []string{"alpha", "beta"}, failed("error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, body := interceptSequence(t, settings, tc.scripts, reviewRequest(t, textTurn("user", "list files")), claudeResponse("tool_use", lsCall))
+			var got []string
+			for _, req := range fake.requests {
+				got = append(got, req.ForcedProvider)
+			}
+			if !reflect.DeepEqual(got, tc.providers) {
+				t.Fatalf("providers = %v, want %v", got, tc.providers)
+			}
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.want})
+		})
+	}
+}
