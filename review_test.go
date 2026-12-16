@@ -636,3 +636,14 @@ func TestReviewerProviderFailover(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderReviewDiagnostics(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_providers": []string{"alpha", "beta"}}
+	deny := answer(t, `{"verdicts":{"call_ls":{"flagged":true,"explanation":"private explanation"}}}`)
+	fake, body := interceptSequence(t, settings, []reviewerScript{{err: hostError(503, "unavailable")}, deny}, reviewRequest(t, textTurn("user", strings.Repeat("private text", 300))), claudeResponse("tool_use", lsCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": flagged("private explanation")})
+	logs := encode(fake.logs)
+	if len(fake.logs) == 0 || strings.Contains(logs, "private") || !strings.Contains(logs, "user_clipped=true") || !strings.Contains(logs, "beta") {
+		t.Fatal("missing winning provider, missing clipping flag, or private content logged")
+	}
+}

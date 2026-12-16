@@ -65,3 +65,7 @@ Claude Code handles each result as follows:
 ## License
 
 This project is released under the [MIT License](LICENSE). Third-party components remain under their respective [licenses](THIRD_PARTY_NOTICES).
+
+For long instructions, set `transcript_char_budget` to 64000 and `transcript_entry_char_limit` to 16000. The effective entry limit cannot exceed a quarter of the total. Larger limits can increase reviewer latency and input usage. Text beyond the entry limit loses its middle. Keep the requested work and its restrictions together.
+
+With explicit reviewer providers, each evaluated batch logs its winning provider, reported model, count and transcript omission flags. The reported model can be a public alias. Match the gateway request ID and provider to Usage Audit to identify the physical model. A directory for receipts does not grant write access to another worktree. Give the reviewer the exact operation and target when explicitly authorizing work outside the project.

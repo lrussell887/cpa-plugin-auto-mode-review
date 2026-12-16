@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ const (
 var (
 	errTimeout    = errors.New("reviewer gave no answer in time")
 	thinkingBlock = regexp.MustCompile(`(?s)^<(?:think|thinking|budget:thinking)>.*?</(?:think|thinking|budget:thinking)>`)
+	safeModelID   = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,100}$`)
 	bare429       = regexp.MustCompile(`\b429\b`)
 	rateLimit     = regexp.MustCompile(`rate[\s_\-]*limit`)
 )
@@ -42,9 +44,10 @@ type verdict struct {
 
 // review is what the reviewer is told about one request, rendered when the request is seen.
 type review struct {
-	cfg        *pluginConfig
-	context    string
-	transcript string
+	cfg         *pluginConfig
+	context     string
+	transcript  string
+	clippedUser bool
 }
 
 // newReview returns nil unless the request asks for a dangerous_tool_use review and a reviewer model is set.
@@ -65,7 +68,8 @@ func newReview(originalRequest []byte) *review {
 	}
 	for _, entry := range request.Safeguards {
 		if entry.Type == "dangerous_tool_use" {
-			return &review{cfg: cfg, context: renderContext(entry.ClassifierContext), transcript: renderTranscript(request.Messages, cfg)}
+			text, cut := renderTranscript(request.Messages, cfg)
+			return &review{cfg: cfg, context: renderContext(entry.ClassifierContext), transcript: text, clippedUser: cut}
 		}
 	}
 	return nil
@@ -192,6 +196,14 @@ loop:
 					next = append(next, use)
 				}
 			}
+			if len(next) < len(pending) && len(providers) > 0 {
+				reported := ojson.GetBytes(o.body, "model").String()
+				if !safeModelID.MatchString(reported) {
+					reported = "unknown"
+				}
+				message := fmt.Sprintf("auto mode review provider=%q reported_model=%q evaluated=%d user_clipped=%t history_omitted=%t", o.provider, reported, len(pending)-len(next), r.clippedUser, strings.Contains(r.transcript, omissionMarker))
+				_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "info", "message": message})
+			}
 			if len(next) == 0 {
 				break loop
 			}
@@ -217,6 +229,13 @@ loop:
 		if out[use.ID].Type == "evaluated" {
 			evaluated++
 		}
+	}
+	if len(providers) > 0 {
+		// Never log reviewer text, tool arguments or service errors for provider races.
+		if evaluated < len(uses) || opened > 1 || rescued {
+			_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": fmt.Sprintf("auto mode review attempts=%d evaluated=%d pending=%d repaired=%t reason=%q", opened, evaluated, len(uses)-evaluated, rescued, reason)})
+		}
+		return out, true
 	}
 	switch {
 	case evaluated == 0:
@@ -254,8 +273,9 @@ func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
 }
 
 type reviewOutcome struct {
-	body []byte
-	err  error
+	provider string
+	body     []byte
+	err      error
 }
 
 // requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
@@ -293,7 +313,7 @@ func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body 
 	if errCall == nil {
 		errCall = json.Unmarshal(raw, &resp)
 	}
-	return reviewOutcome{resp.Body, errCall}
+	return reviewOutcome{provider: provider, body: resp.Body, err: errCall}
 }
 
 // replyText is the first choice's content without a leading thinking block, or the reason for an error the

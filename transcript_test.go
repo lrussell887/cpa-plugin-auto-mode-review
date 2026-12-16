@@ -322,3 +322,19 @@ func TestReviewerContextIsEmptyWhenItIsNotAnObject(t *testing.T) {
 		t.Fatalf("context = %v, want empty", context)
 	}
 }
+
+func TestReviewKeepsScopeAndConstraints(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "transcript_entry_char_limit": 16000, "transcript_char_budget": 64000}
+	instruction := strings.Repeat("a", 2009) + "Preserve local changes." + strings.Repeat("b", 830) + "Edit only sibling/pyproject.toml." + strings.Repeat("c", 370)
+	messages := []map[string]any{textTurn("user", "start"), textTurn("user", instruction)}
+	for range 100 {
+		messages = append(messages, turn("user", []any{toolResultBlock("test", strings.Repeat("x", 700))}))
+	}
+	for range 4 {
+		messages = append(messages, textTurn("assistant", strings.Repeat("x", 15000)))
+	}
+	got := transcriptFor(t, settings, messages...).transcript
+	if !strings.Contains(got, instruction) || runes(got) > 64000 {
+		t.Fatal("user scope lost or budget exceeded")
+	}
+}

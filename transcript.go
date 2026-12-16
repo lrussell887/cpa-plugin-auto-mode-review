@@ -16,9 +16,10 @@ var (
 )
 
 type transcriptLine struct {
-	text     string
-	size     int
-	fromUser bool
+	text        string
+	size        int
+	fromUser    bool
+	clippedUser bool
 }
 
 func renderContext(raw json.RawMessage) string {
@@ -43,20 +44,24 @@ func renderContext(raw json.RawMessage) string {
 	return encode(selected)
 }
 
-func renderTranscript(messages []claudeMessage, cfg *pluginConfig) string {
+func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool) {
 	// An entry longer than its share of the budget would be dropped whole, so each is capped at a quarter of it.
 	entryLimit := min(cfg.TranscriptEntryCharLimit, max(cfg.TranscriptCharBudget/4, 1))
 	resultLimit := min(cfg.ToolResultCharLimit, max(cfg.TranscriptCharBudget/4, 1))
 	var opening, later []transcriptLine
+	clippedUser := false
 	for i, message := range messages {
 		lines := messageLines(message, entryLimit, resultLimit)
+		for _, line := range lines {
+			clippedUser = clippedUser || line.clippedUser
+		}
 		if i == 0 {
 			opening = lines
 		} else {
 			later = append(later, lines...)
 		}
 	}
-	return strings.Join(linesWithinBudget(opening, later, cfg.TranscriptCharBudget), "\n")
+	return strings.Join(linesWithinBudget(opening, later, cfg.TranscriptCharBudget), "\n"), clippedUser
 }
 
 func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcriptLine {
@@ -97,10 +102,14 @@ func textLine(role, text string, limit int) transcriptLine {
 		return newLine(map[string]string{role: clipped(text, limit)}, false)
 	}
 	fromUser := !strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "<system-reminder>")
-	if runes := []rune(text); len(runes) > limit {
+	over := utf8.RuneCountInString(text) > limit
+	if over {
+		runes := []rune(text)
 		text = string(runes[:limit/2]) + " [middle truncated] " + string(runes[len(runes)-(limit-limit/2):])
 	}
-	return newLine(map[string]string{role: text}, fromUser)
+	line := newLine(map[string]string{role: text}, fromUser)
+	line.clippedUser = over && fromUser
+	return line
 }
 
 func newLine(value any, fromUser bool) transcriptLine {
@@ -125,12 +134,18 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 	markerSize := utf8.RuneCountInString(omissionMarker) + 1
 	forLater := budget - totalSize(keptOpening) - markerSize
 	kept := make([]bool, len(later))
+	// Let the newest whole user entry borrow space from tool output when
+	// JSON framing would otherwise put it just above its reserved share.
+	userShare := forLater / 2
 	userCost := 0
 	for i := len(later) - 1; i >= 0; i-- {
 		if !later[i].fromUser {
 			continue
 		}
-		if userCost+later[i].size+markerSize > forLater/2 {
+		if userCost == 0 {
+			userShare = min(forLater, max(userShare, later[i].size+markerSize))
+		}
+		if userCost+later[i].size+markerSize > userShare {
 			break
 		}
 		userCost += later[i].size + markerSize
