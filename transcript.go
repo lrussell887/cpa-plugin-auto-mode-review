@@ -50,8 +50,9 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 	resultLimit := min(cfg.ToolResultCharLimit, max(cfg.TranscriptCharBudget/4, 1))
 	var opening, later []transcriptLine
 	clippedUser := false
+	var pendingSkill string
 	for i, message := range messages {
-		lines := messageLines(message, entryLimit, resultLimit)
+		lines := messageLines(message, entryLimit, resultLimit, &pendingSkill)
 		for _, line := range lines {
 			clippedUser = clippedUser || line.clippedUser
 		}
@@ -71,21 +72,50 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 	return strings.Join(linesWithinBudget(opening, later, cfg.TranscriptCharBudget), "\n"), clippedUser
 }
 
-func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcriptLine {
+func messageLines(message claudeMessage, entryLimit, resultLimit int, pendingSkill *string) []transcriptLine {
+	if message.Role != "user" {
+		*pendingSkill = ""
+	}
+	// Only the adjacent reference with the matching skill name belongs to the wrapper.
+	textLine := func(text string) transcriptLine {
+		m := message
+		prev := *pendingSkill
+		*pendingSkill = ""
+		if m.Role == "user" {
+			trimmed := strings.TrimSpace(text)
+			if prev != "" && strings.EqualFold(strings.TrimSpace(strings.SplitN(trimmed, "\n", 2)[0]), "# "+prev+" reference") {
+				m.IsMeta = true
+			}
+			if rest, ok := strings.CutPrefix(trimmed, "<command-message>"); ok {
+				name, tail, ok := strings.Cut(rest, "</command-message>")
+				if ok && name != "" && strings.TrimSpace(tail) == "<command-name>"+name+"</command-name>\n<skill-format>true</skill-format>" {
+					m.IsMeta = true
+					*pendingSkill = strings.ReplaceAll(name, "-", " ")
+				}
+			}
+		}
+		return m.textLine(text, entryLimit)
+	}
 	if message.Role != "user" && message.Role != "assistant" {
 		return nil
 	}
 	var text string
 	if json.Unmarshal(message.Content, &text) == nil {
-		return []transcriptLine{message.textLine(text, entryLimit)}
+		return []transcriptLine{textLine(text)}
 	}
 	var blocks []contentBlock
-	_ = json.Unmarshal(message.Content, &blocks)
+	if json.Unmarshal(message.Content, &blocks) != nil || len(blocks) == 0 {
+		*pendingSkill = ""
+		return nil
+	}
 	var lines []transcriptLine
 	for _, block := range blocks {
+		if block.Type != "text" {
+			*pendingSkill = ""
+		}
 		switch block.Type {
 		case "text":
-			lines = append(lines, message.textLine(block.Text, entryLimit))
+			lines = append(lines, textLine(block.Text))
 		case "tool_use":
 			var input any = block.Input
 			if rendered := encode(block.Input); utf8.RuneCountInString(rendered) > entryLimit {
