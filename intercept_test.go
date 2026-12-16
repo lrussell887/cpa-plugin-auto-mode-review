@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"slices"
@@ -130,26 +131,48 @@ func messageDelta(t *testing.T, stopReason string, results any) []byte {
 	return event(t, "message_delta", map[string]any{"delta": delta, "usage": map[string]any{"output_tokens": 9}})
 }
 
-// stream drives a stream through the plugin and returns the plugin's body for the last chunk, empty when it passes
-// unchanged; every earlier chunk must pass unchanged.
+// Compare the actual delivered bytes, including held chunks, and return
+// the changed final event group for the existing verdict assertions.
 func stream(t *testing.T, format string, original []byte, chunks ...[]byte) []byte {
 	t.Helper()
-	send := func(request pluginapi.StreamChunkInterceptRequest) []byte {
+	var wire []byte
+	send := func(request pluginapi.StreamChunkInterceptRequest) {
 		request.RequestID, request.SourceFormat = t.Name(), format
 		var out pluginapi.StreamChunkInterceptResponse
 		decode(t, handle(t, pluginabi.MethodResponseInterceptStreamChunk, struct {
 			pluginapi.StreamChunkInterceptRequest
 			HostCallbackID string `json:"host_callback_id"`
 		}{request, "callback"}), &out)
-		return out.Body
-	}
-	send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: pluginapi.StreamChunkHeaderInitIndex, OriginalRequest: original})
-	for i, chunk := range chunks[:len(chunks)-1] {
-		if changed := send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: i, Body: chunk}); len(changed) != 0 {
-			t.Fatalf("chunk %d = %s, want it unchanged", i, changed)
+		if out.DropChunk {
+			return
+		}
+		if len(out.Body) > 0 {
+			wire = append(wire, out.Body...)
+		} else {
+			wire = append(wire, request.Body...)
 		}
 	}
-	return send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: len(chunks) - 1, Body: chunks[len(chunks)-1]})
+	send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: pluginapi.StreamChunkHeaderInitIndex, OriginalRequest: original})
+	for i, c := range chunks {
+		send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: i, Body: c})
+	}
+	if bytes.HasPrefix(wire, []byte("event: error")) {
+		return wire
+	}
+	if !bytes.Contains(chunks[len(chunks)-1], []byte("event: message_delta")) {
+		return nil
+	}
+	stop := event(t, "message_stop", map[string]any{})
+	send(pluginapi.StreamChunkInterceptRequest{ChunkIndex: len(chunks), Body: stop})
+	prefix := bytes.Join(chunks[:len(chunks)-1], nil)
+	if !bytes.HasPrefix(wire, prefix) || !bytes.HasSuffix(wire, stop) {
+		t.Fatalf("bad stream framing %q", wire)
+	}
+	last := wire[len(prefix) : len(wire)-len(stop)]
+	if bytes.Equal(last, chunks[len(chunks)-1]) {
+		return nil
+	}
+	return last
 }
 
 // streamResults reads safeguard_results from the final message_delta, which keeps its stop reason and usage.

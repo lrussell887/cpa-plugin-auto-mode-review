@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	strict "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -20,6 +22,8 @@ type streamState struct {
 	stopReason       string
 	invalid          bool
 	results          string
+	pendingWire      []byte
+	stopped          bool
 }
 
 func interceptResponse(raw []byte) ([]byte, error) {
@@ -75,25 +79,75 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 	if !ok {
 		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
 	}
-	// Each Claude stream chunk from CPA is whole SSE events; only a data line can change.
-	lines := bytes.SplitAfter(req.Body, []byte("\n"))
-	changed := false
-	for i, line := range lines {
-		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
-			data = bytes.TrimSpace(data)
-			if stamped, ok := value.(*streamState).observe(data, req.HostCallbackID); ok {
-				if value.(*streamState).invalid {
-					return okEnvelope(pluginapi.StreamChunkInterceptResponse{Body: []byte("event: error\ndata: " + streamError + "\n\n")})
+	return okEnvelope(value.(*streamState).filter(req.Body, req.HostCallbackID))
+}
+
+// Claude Code can execute a proposal as soon as its verdict arrives. Keep
+// both in the same delivery as message_stop, including native verdicts.
+const maxPendingWire = 8 << 20
+
+func (st *streamState) filter(body []byte, callbackID string) pluginapi.StreamChunkInterceptResponse {
+	drop := pluginapi.StreamChunkInterceptResponse{DropChunk: true}
+	if st.invalid || st.stopped {
+		return drop
+	}
+	fail := func() pluginapi.StreamChunkInterceptResponse {
+		st.invalid = true
+		st.pendingWire = nil
+		return pluginapi.StreamChunkInterceptResponse{Body: []byte("event: error\ndata: " + streamError + "\n\n")}
+	}
+	if len(body) > maxPendingWire-len(st.pendingWire) {
+		return fail()
+	}
+	// CPA supplies complete SSE events. Preserve the original framing and
+	// replace only the data lines that require a local verdict.
+	var out bytes.Buffer
+	hold := len(st.pendingWire) > 0
+	for line := range bytes.SplitAfterSeq(body, []byte("\n")) {
+		raw, ok := bytes.CutPrefix(line, []byte("data:"))
+		if ok {
+			data := bytes.TrimSpace(raw)
+			var header struct {
+				Type string `json:"type"`
+			}
+			if strict.Unmarshal(data, &header) != nil || header.Type == "" || st.stopped {
+				return fail()
+			}
+			switch header.Type {
+			case "error":
+				st.pendingWire = nil
+				st.invalid = true
+				return pluginapi.StreamChunkInterceptResponse{Body: append(append([]byte("event: error\ndata: "), data...), '\n', '\n')}
+			case "message_stop":
+				if st.stopReason == "" {
+					return fail()
 				}
-				lines[i] = bytes.Replace(line, data, stamped, 1)
-				changed = true
+				st.stopped = true
+			case "message_delta":
+				hold = true
+			}
+			if stamped, changed := st.observe(data, callbackID); changed {
+				if st.invalid {
+					return fail()
+				}
+				line = bytes.Replace(line, data, stamped, 1)
 			}
 		}
+		out.Write(line)
 	}
-	if !changed {
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
+	if !hold && len(st.order) == 0 {
+		return pluginapi.StreamChunkInterceptResponse{}
 	}
-	return okEnvelope(pluginapi.StreamChunkInterceptResponse{Body: bytes.Join(lines, nil)})
+	if out.Len() > maxPendingWire-len(st.pendingWire) {
+		return fail()
+	}
+	st.pendingWire = append(st.pendingWire, out.Bytes()...)
+	if !st.stopped {
+		return drop
+	}
+	ready := st.pendingWire
+	st.pendingWire = nil
+	return pluginapi.StreamChunkInterceptResponse{Body: ready}
 }
 
 // observe tracks one event and returns it with the verdicts when it is the message's final message_delta.
@@ -105,9 +159,10 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 		Delta        json.RawMessage `json:"delta"`
 	}
 	if json.Unmarshal(data, &event) != nil {
-		return nil, false
+		st.invalid = true
+		return []byte(streamError), true
 	}
-	if st.stopReason != "" && (event.Type == "content_block_start" || event.Type == "content_block_delta") {
+	if st.stopReason != "" && event.Type != "message_stop" && event.Type != "ping" && event.Type != "message_delta" {
 		st.invalid = true
 	}
 	if st.invalid {
@@ -130,7 +185,11 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	case "message_delta":
 		var delta map[string]json.RawMessage
 		// An upstream that answers the review itself is left alone.
-		if json.Unmarshal(event.Delta, &delta) != nil || !present(delta["stop_reason"]) {
+		if json.Unmarshal(event.Delta, &delta) != nil || (!present(delta["stop_reason"]) && (st.stopReason != "" || present(delta["safeguard_results"]))) {
+			st.invalid = true
+			return []byte(streamError), true
+		}
+		if !present(delta["stop_reason"]) {
 			return nil, false
 		}
 		var stopReason string
@@ -138,10 +197,15 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 			st.invalid = true
 			return []byte(streamError), true
 		}
+		if st.stopReason != "" && keepUpstream(delta["safeguard_results"]) {
+			st.invalid = true
+			return []byte(streamError), true
+		}
 		st.stopReason = stopReason
 		if st.upstreamAnswered {
 			return nil, false
 		}
+
 		if keepUpstream(delta["safeguard_results"]) {
 			st.upstreamAnswered = true
 			return nil, false
@@ -152,7 +216,8 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 			st.results = st.review.results(st.pending(stopReason == "max_tokens"), callbackID)
 		}
 		if doc.SetRaw("delta.safeguard_results", st.results) != nil {
-			return nil, false
+			st.invalid = true
+			return []byte(streamError), true
 		}
 		return doc.Bytes(), true
 	}
@@ -166,7 +231,7 @@ func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
 		use := *st.uses[index]
 		arguments := st.arguments[index]
 		switch {
-		case hitMaxTokens && index == st.lastIndex, arguments != "" && !json.Valid([]byte(arguments)):
+		case hitMaxTokens && index == st.lastIndex, arguments != "" && !jsontext.Value(arguments).IsValid():
 			use.truncated = true
 		case arguments != "":
 			use.Input = json.RawMessage(arguments)
