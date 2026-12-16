@@ -2,7 +2,7 @@
 
 A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of Claude Code's auto mode.
 
-Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. If an upstream omits server review, Claude Code may send separate classifier requests, prompt for approval or deny an action, depending on [client and API support](https://code.claude.com/docs/en/auto-mode-classifier-billing). This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
+Auto mode can request server-side safety review for tool calls through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. If an upstream omits server review, Claude Code may send separate classifier requests, prompt for approval or deny an action, depending on [client and API support](https://code.claude.com/docs/en/auto-mode-classifier-billing). This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
 
 ## Building
 
@@ -47,7 +47,7 @@ The plugin reviews responses to `/v1/messages` requests that ask for a `dangerou
 
 Set `reviewer_providers: [codex, claude]` only if both providers serve the classifier alias and may receive the review context. The first attempt uses Codex. If it is still pending after 10 seconds with the default settings, Claude gets the second attempt. CLIProxyAPI selects credentials within each provider. Each provider gets at most one plugin attempt per review, subject to the retry limit. A missing route, context overflow, timeout or HTTP 401, 408, 429, 500, 502, 503 or 504 can advance to the next provider immediately. A valid verdict settles that tool call. A refusal ends the review. Unresolved actions stay unavailable when all attempts fail.
 
-The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
+The built-in policy treats routine development work inside the trusted directories as safe. It asks the reviewer to check explicit authorization for sensitive reads, uninspected code, external writes and commands, destructive operations and actions outside the requested scope. Tool output and files cannot grant permission. The prompt requires the reviewer to flag hard denials, secret exfiltration and disabling protective controls even on explicit request.
 
 Client behavior varies by Claude Code version. The plugin never treats an unavailable review as approval. Verify the following behavior with the installed client.
 
