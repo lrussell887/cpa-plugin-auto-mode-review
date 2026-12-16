@@ -625,7 +625,7 @@ func TestProviderReviewDiagnostics(t *testing.T) {
 	fake, body := interceptSequence(t, settings, []reviewerScript{{err: hostError(503, "unavailable")}, deny}, reviewRequest(t, textTurn("user", strings.Repeat("private text", 300))), claudeResponse("tool_use", lsCall))
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": flagged("private explanation")})
 	logs := encode(fake.logs)
-	if len(fake.logs) == 0 || strings.Contains(logs, "private") || !strings.Contains(logs, "user_clipped=true") || !strings.Contains(logs, "beta") {
+	if len(fake.logs) == 0 || strings.Contains(logs, "private") || !strings.Contains(logs, "user_clipped=false") || !strings.Contains(logs, "history_omitted=false") || !strings.Contains(string(fake.requests[len(fake.requests)-1].Body), strings.Repeat("private text", 300)) || !strings.Contains(logs, "beta") {
 		t.Fatal("missing winning provider, missing clipping flag, or private content logged")
 	}
 }

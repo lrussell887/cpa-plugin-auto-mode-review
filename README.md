@@ -2,7 +2,7 @@
 
 A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of Claude Code's auto mode.
 
-Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. When CPA routes Claude Code to other models, nothing answers that request, and Claude Code denies every action that needs a review. This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
+Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. If an upstream omits server review, Claude Code may send separate classifier requests, prompt for approval or deny an action, depending on [client and API support](https://code.claude.com/docs/en/auto-mode-classifier-billing). This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
 
 ## Building
 
@@ -76,10 +76,10 @@ The reviewer labels metadata and recognized Claude Code skill and command wrappe
 
 ## Review integrity
 
-The reviewer gets the supplied hard-deny rules and a clean/dirty signal when Git status is structured. Unstructured nonempty status prompts verification without forwarding paths. The mandatory instructions prioritize hard denials and distinguish a one-time destructive approval from a scoped standing grant.
+The reviewer gets the supplied hard-deny rules and a clean/dirty signal when Git status is structured. Unstructured nonempty status prompts verification without forwarding paths. The plugin uses its own policy and can be stricter than Claude Code outside trusted directories. Its prompt asks the model to prioritize hard denials and distinguish a one-time destructive approval from a scoped standing grant.
 
 Before trimming, the plugin pairs assistant calls with successful tool results by ID. It counts prior matches by tool name and canonical input for each pending action. The reviewer also receives the last matching proposal's position relative to user entries and whether it completed, returned an error with uncertain effects, or lacked a result. These are signals for the classifier. It cannot identify equivalent commands with different arguments or recover history removed by the client.
 
-A local pattern scan checks tool-result text for instruction overrides and credential requests before clipping. It adds a warning without copying the matched text. This heuristic can miss attacks or flag benign text. It does not reproduce Anthropic's private screening service. Keep deterministic permission rules for operations that must never run.
+A local pattern scan checks tool-result text for instruction overrides and credential requests before clipping. It adds a warning without copying the matched text. This heuristic can miss attacks or flag benign text. It only informs the reviewer after generation. It cannot warn the generating model before it reads the tool result. Model instructions cannot guarantee enforcement. Keep deterministic permission rules for operations that must never run.
 
 The plugin retries eligible technical failures, including numeric errors embedded in successful HTTP responses. A policy refusal stops review. Repeated terminal events can reuse a decision only for the same stop reason and unchanged action set. Late content or conflicting stop reasons produce a stream error. A gateway cannot retract events a client has already consumed.

@@ -476,5 +476,5 @@ func protectedTranscript(messages []claudeMessage, cfg *pluginConfig) (string, b
 		out = append(out, l.text)
 		gap = false
 	}
-	return strings.Join(out, "\n"), true
+	return strings.Join(out, "\n"), false
 }
