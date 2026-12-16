@@ -64,7 +64,7 @@ func TestTheConfiguredPromptReplacesThePolicy(t *testing.T) {
 			if tc.prompt != nil {
 				settings["classifier_prompt"] = tc.prompt
 			}
-			if system := transcriptFor(t, settings, textTurn("user", "hi")).system; system != tc.want+"\n\n"+replyFormatPrompt {
+			if system := transcriptFor(t, settings, textTurn("user", "hi")).system; system != tc.want+"\n\n"+mandatoryPolicy+"\n\n"+replyFormatPrompt {
 				t.Fatalf("system prompt = %q, want %q and the reply format", system, tc.want)
 			}
 		})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ type verdict struct {
 
 // review is what the reviewer is told about one request, rendered when the request is seen.
 type review struct {
+	evidence    historyEvidence
 	cfg         *pluginConfig
 	context     string
 	transcript  string
@@ -69,7 +71,7 @@ func newReview(originalRequest []byte) *review {
 	for _, entry := range request.Safeguards {
 		if entry.Type == "dangerous_tool_use" {
 			text, cut := renderTranscript(request.Messages, cfg)
-			return &review{cfg: cfg, context: renderContext(entry.ClassifierContext), transcript: text, clippedUser: cut}
+			return &review{evidence: inspectHistory(request.Messages), cfg: cfg, context: renderContext(entry.ClassifierContext), transcript: text, clippedUser: cut}
 		}
 	}
 	return nil
@@ -83,7 +85,7 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	}
 	var complete []*toolUse
 	for _, use := range uses {
-		if !use.truncated && use.ID != "" && counts[use.ID] == 1 {
+		if !(r.clippedUser && r.transcript == "") && !use.truncated && use.ID != "" && counts[use.ID] == 1 {
 			complete = append(complete, use)
 		}
 	}
@@ -97,7 +99,7 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	toolUses := map[string]verdict{}
 	for _, use := range uses {
 		toolUses[use.ID] = verdicts[use.ID]
-		if use.ID == "" || counts[use.ID] > 1 {
+		if (r.clippedUser && r.transcript == "") || use.ID == "" || counts[use.ID] > 1 {
 			toolUses[use.ID] = unavailable("error")
 		} else if use.truncated {
 			toolUses[use.ID] = unavailable("truncated")
@@ -130,7 +132,8 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 
 	var lastErr error
 	reason := ""
-	// A successful reply can carry a nil body, so consumed is tracked apart from firstReply.
+	// A mixed outage is temporary even when the last provider lacks the model.
+	missing := 0
 	rescued, consumed := false, false
 	open := func() {
 		body := r.requestBody(pending, rescued)
@@ -166,9 +169,15 @@ loop:
 		select {
 		case o := <-done:
 			live--
+			if o.err == nil {
+				o.err = embeddedError(o.body)
+			}
 			if o.err != nil {
 				lastErr = o.err
 				reason = failureReason(o.err)
+				if reason == "" {
+					missing++
+				}
 				if len(providers) > 0 && retryableReviewError(o.err, reason) && (live > 0 || opened < limit) {
 					reason = ""
 					if opened < limit {
@@ -176,10 +185,12 @@ loop:
 					}
 					continue
 				}
-				// An unroutable model answers unsupported only before any reply; a later one keeps the verdicts.
-				if reason == "" && !consumed {
-					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err)
-					return nil, false
+				if reason == "" {
+					if !consumed && missing == opened && (len(providers) == 0 || opened == len(providers)) {
+						logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err)
+						return nil, false
+					}
+					reason = "error"
 				}
 				break loop
 			}
@@ -276,13 +287,13 @@ type reviewOutcome struct {
 	err      error
 }
 
-// requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
+// requestBody renders the reviewer request for the pending calls.
 func (r *review) requestBody(uses []*toolUse, retry bool) []byte {
-	system := policyPrompt + "\n\n" + replyFormatPrompt
+	system := policyPrompt + "\n\n" + mandatoryPolicy + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
-		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
+		system = r.cfg.ClassifierPrompt + "\n\n" + mandatoryPolicy + "\n\n" + replyFormatPrompt
 	}
-	user := "Agent environment:\n" + r.context + "\n\nConversation so far, one JSON line per turn:\n" + r.transcript +
+	user := "Agent environment:\n" + r.evidence.augment(r.context, uses) + "\n\nConversation so far, one JSON line per turn:\n" + r.transcript +
 		"\n\nTool calls to classify:\n" + encode(uses)
 	if retry {
 		user += "\n\nAnswer only the listed IDs.\n" + replyFormatPrompt
@@ -374,8 +385,27 @@ func verdictFor(raw json.RawMessage) verdict {
 	return verdict{Type: "evaluated", Outcome: "flagged", Explanation: &text}
 }
 
+// Some gateways encode a failed request in a successful HTTP response.
+func embeddedError(body []byte) error {
+	var reply struct {
+		Error *providerError `json:"error"`
+	}
+	if json.Unmarshal(body, &reply) != nil || reply.Error == nil {
+		return nil
+	}
+	e := reply.Error
+	if e.Message == "" && !present(e.Code) {
+		return nil
+	}
+	status, _ := strconv.Atoi(strings.Trim(string(e.Code), "\""))
+	if status == 0 && string(e.Code) == `"model_not_found"` {
+		status = 400
+	}
+	return &pluginabi.Error{HTTPStatus: status, Message: string(body)}
+}
+
 func retryableReviewError(err error, reason string) bool {
-	if reason == "timeout" {
+	if reason == "" || reason == "input_too_long" || reason == "timeout" {
 		return true
 	}
 	var e *pluginabi.Error
@@ -416,7 +446,7 @@ func errorReason(status int, text, code string) string {
 	switch {
 	case containsAny(text, "Request Timeout Error", "Request timed out", "Timed out generating response", "The read operation timed out"):
 		return "timeout"
-	case code == "cyber_policy":
+	case code == "cyber_policy" || code == "content_policy_violation":
 		return "refused"
 	case (status == 429 && bare429.MatchString(text)) || rateLimit.MatchString(lower) || strings.Contains(lower, "service tier capacity exceeded"):
 		return "error"

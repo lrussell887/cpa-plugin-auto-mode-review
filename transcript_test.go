@@ -309,7 +309,7 @@ func TestReviewerContextKeepsThePolicyKeysAndTrimsGitState(t *testing.T) {
 	delete(want, "v")
 	delete(want, "user_identity")
 	delete(want, "rule_roots")
-	want["git_state"] = map[string]any{"cwd": "/work", "root": nil, "branch": "main", "default_branch": "main", "visibility": map[string]any{"origin": nil}}
+	want["git_state"] = map[string]any{"status": map[string]any{"clean": false}, "cwd": "/work", "root": nil, "branch": "main", "default_branch": "main", "visibility": map[string]any{"origin": nil}}
 	if got := sentToReviewer(t, fake).context; !reflect.DeepEqual(got, want) {
 		t.Fatalf("context = %v, want %v", got, want)
 	}

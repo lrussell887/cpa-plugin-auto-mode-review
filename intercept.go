@@ -8,6 +8,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+const streamError = `{"type":"error","error":{"type":"api_error","message":"inconsistent tool review stream"}}`
+
 type streamState struct {
 	review           *review
 	uses             map[int]*toolUse
@@ -15,6 +17,8 @@ type streamState struct {
 	arguments        map[int]string
 	lastIndex        int
 	upstreamAnswered bool
+	stopReason       string
+	invalid          bool
 	results          string
 }
 
@@ -78,6 +82,9 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
 			data = bytes.TrimSpace(data)
 			if stamped, ok := value.(*streamState).observe(data, req.HostCallbackID); ok {
+				if value.(*streamState).invalid {
+					return okEnvelope(pluginapi.StreamChunkInterceptResponse{Body: []byte("event: error\ndata: " + streamError + "\n\n")})
+				}
 				lines[i] = bytes.Replace(line, data, stamped, 1)
 				changed = true
 			}
@@ -100,13 +107,11 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	if json.Unmarshal(data, &event) != nil {
 		return nil, false
 	}
-	if st.upstreamAnswered {
-		return nil, false
+	if st.stopReason != "" && (event.Type == "content_block_start" || event.Type == "content_block_delta") {
+		st.invalid = true
 	}
-	if st.results != "" && (event.Type == "content_block_start" || event.Type == "content_block_delta") {
-		// A changed action set must never reuse an earlier approval.
-		st.upstreamAnswered = true
-		return nil, false
+	if st.invalid {
+		return []byte(streamError), true
 	}
 	switch event.Type {
 	case "content_block_start":
@@ -128,12 +133,20 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 		if json.Unmarshal(event.Delta, &delta) != nil || !present(delta["stop_reason"]) {
 			return nil, false
 		}
+		var stopReason string
+		if json.Unmarshal(delta["stop_reason"], &stopReason) != nil || stopReason == "" || (st.stopReason != "" && st.stopReason != stopReason) {
+			st.invalid = true
+			return []byte(streamError), true
+		}
+		st.stopReason = stopReason
+		if st.upstreamAnswered {
+			return nil, false
+		}
 		if keepUpstream(delta["safeguard_results"]) {
 			st.upstreamAnswered = true
 			return nil, false
 		}
-		var stopReason string
-		_ = json.Unmarshal(delta["stop_reason"], &stopReason)
+
 		doc := ojson.NewDoc(data)
 		if st.results == "" {
 			st.results = st.review.results(st.pending(stopReason == "max_tokens"), callbackID)

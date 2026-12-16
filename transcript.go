@@ -35,10 +35,25 @@ func renderContext(raw json.RawMessage) string {
 	}
 	var gitState map[string]json.RawMessage
 	if json.Unmarshal(context["git_state"], &gitState) == nil && gitState != nil {
-		reduced := map[string]json.RawMessage{}
+		reduced := map[string]any{}
 		for _, key := range gitStateKeys {
 			if value, ok := gitState[key]; ok {
 				reduced[key] = value
+			}
+		}
+		// Include the clean/dirty signal without disclosing paths or diff contents.
+		if status := gitState["status"]; present(status) {
+			var obj struct {
+				Clean *bool `json:"clean"`
+			}
+			var text string
+			switch {
+			case json.Unmarshal(status, &obj) == nil && obj.Clean != nil:
+				reduced["status"] = map[string]bool{"clean": *obj.Clean}
+			case json.Unmarshal(status, &text) == nil && strings.TrimSpace(text) != "":
+				reduced["status"] = "non-empty status, verify changes before discarding work"
+			default:
+				reduced["status"] = "unknown"
 			}
 		}
 		selected["git_state"] = reduced
@@ -79,7 +94,11 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 			clippedUser = clippedUser || line.clippedUser
 		}
 	}
-	return strings.Join(result, "\n"), clippedUser
+	text := strings.Join(result, "\n")
+	if utf8.RuneCountInString(text) > cfg.TranscriptCharBudget {
+		return "", true
+	}
+	return text, clippedUser
 }
 
 func messageLines(message claudeMessage, entryLimit, resultLimit int, pendingSkill *string) []transcriptLine {

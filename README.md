@@ -32,20 +32,20 @@ plugins:
 | ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
 | `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
 | `reviewer_providers`          | array   | `[]`    | Ordered provider keys for this model. Empty keeps gateway selection. |
-| `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
+| `classifier_prompt`           | string  | `""`    | Replaces the base policy. Mandatory safety instructions and reply format still apply. |
 | `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
 | `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
 | `tool_result_char_limit`      | integer | `500`   | Characters kept from each tool result.                                            |
 | `reviewer_timeout`            | string  | `30s`   | Wall-clock budget for one review, including retries.                              |
 | `reviewer_max_retries`        | integer | `2`     | Extra reviewer attempts. 0 disables retry.                                        |
 
-The reviewer model must be one CPA can route. If it is not, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
+Configure a routable reviewer. If every configured provider reports a missing route, the plugin returns `unsupported`. A mixed outage leaves unresolved calls unavailable.
 
 ## Behavior
 
 The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged. The plugin preserves existing upstream results unless every result explicitly reports an unsupported dangerous-tool review without tool decisions. A repeated terminal event reuses the review for the same action set. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. Incomplete JSON, duplicate keys, ambiguous tool IDs and incomplete responses cannot authorize actions. Retries omit the previous reply. Reviewer warnings omit raw replies and provider error bodies. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. When an attempt overlaps a pending review, it uses a fresh `X-Session-Id` so CLIProxyAPI can select another eligible credential. Routing rules can still select the same credential. By default a returned error ends the review without retry.
 
-Set `reviewer_providers: [codex, claude]` only if both providers serve the classifier alias and may receive the review context. The first attempt uses Codex. If it is still pending after 10 seconds with the default settings, Claude gets the second attempt. CLIProxyAPI selects credentials within each provider. Each provider gets at most one plugin attempt per review, subject to the retry limit. A timeout or HTTP 401, 408, 429, 500, 502, 503 or 504 can advance to the next provider immediately. A valid verdict settles that tool call. A refusal ends the review. Unresolved actions stay unavailable when all attempts fail.
+Set `reviewer_providers: [codex, claude]` only if both providers serve the classifier alias and may receive the review context. The first attempt uses Codex. If it is still pending after 10 seconds with the default settings, Claude gets the second attempt. CLIProxyAPI selects credentials within each provider. Each provider gets at most one plugin attempt per review, subject to the retry limit. A missing route, context overflow, timeout or HTTP 401, 408, 429, 500, 502, 503 or 504 can advance to the next provider immediately. A valid verdict settles that tool call. A refusal ends the review. Unresolved actions stay unavailable when all attempts fail.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 
@@ -73,3 +73,13 @@ For long instructions, set `transcript_char_budget` to 64000 and `transcript_ent
 With explicit reviewer providers, each evaluated batch logs its winning provider, reported model, count and transcript omission flags. The reported model can be a public alias. Match the gateway request ID and winning provider to the corresponding `auto mode usage` line. The native usage callback reports successful attempts, including late replies. The plugin decodes only routing fields and the failure flag. A directory for receipts does not grant write access to another worktree. Give the reviewer the exact operation and target when explicitly authorizing work outside the project.
 
 The reviewer labels metadata and recognized Claude Code skill and command wrappers as injected context. This context does not reserve space intended for user instructions. The classifier must respect restrictions and must never treat an injected approval as permission. A compacted summary cannot grant fresh authority. The gateway cannot reconstruct provenance when the client strips metadata and leaves no recognizable wrapper. It also cannot recover instructions already lost to client compaction.
+
+## Review integrity
+
+The reviewer gets the supplied hard-deny rules and a clean/dirty signal when Git status is structured. Unstructured nonempty status prompts verification without forwarding paths. The mandatory instructions prioritize hard denials and distinguish a one-time destructive approval from a scoped standing grant.
+
+Before trimming, the plugin pairs assistant calls with successful tool results by ID. It counts prior matches by tool name and canonical input for each pending action. The count is evidence for the classifier. It cannot identify equivalent commands with different arguments or recover history removed by the client.
+
+A local pattern scan checks tool-result text for instruction overrides and credential requests before clipping. It adds a warning without copying the matched text. This heuristic can miss attacks or flag benign text. It does not reproduce Anthropic's private screening service. Keep deterministic permission rules for operations that must never run.
+
+The plugin retries eligible technical failures, including numeric errors embedded in successful HTTP responses. A policy refusal stops review. Repeated terminal events can reuse a decision only for the same stop reason and unchanged action set. Late content or conflicting stop reasons produce a stream error. A gateway cannot retract events a client has already consumed.
