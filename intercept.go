@@ -9,11 +9,13 @@ import (
 )
 
 type streamState struct {
-	review    *review
-	uses      map[int]*toolUse
-	order     []int
-	arguments map[int]string
-	lastIndex int
+	review           *review
+	uses             map[int]*toolUse
+	order            []int
+	arguments        map[int]string
+	lastIndex        int
+	upstreamAnswered bool
+	results          string
 }
 
 func interceptResponse(raw []byte) ([]byte, error) {
@@ -33,7 +35,7 @@ func interceptResponse(raw []byte) ([]byte, error) {
 		SafeguardResults json.RawMessage `json:"safeguard_results"`
 	}
 	r := newReview(req.OriginalRequest)
-	if r == nil || json.Unmarshal(req.Body, &response) != nil || present(response.SafeguardResults) {
+	if r == nil || json.Unmarshal(req.Body, &response) != nil || keepUpstream(response.SafeguardResults) {
 		return okEnvelope(pluginapi.ResponseInterceptResponse{})
 	}
 	var uses []*toolUse
@@ -98,6 +100,14 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	if json.Unmarshal(data, &event) != nil {
 		return nil, false
 	}
+	if st.upstreamAnswered {
+		return nil, false
+	}
+	if st.results != "" && (event.Type == "content_block_start" || event.Type == "content_block_delta") {
+		// A changed action set must never reuse an earlier approval.
+		st.upstreamAnswered = true
+		return nil, false
+	}
 	switch event.Type {
 	case "content_block_start":
 		st.lastIndex = event.Index
@@ -115,13 +125,20 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	case "message_delta":
 		var delta map[string]json.RawMessage
 		// An upstream that answers the review itself is left alone.
-		if json.Unmarshal(event.Delta, &delta) != nil || !present(delta["stop_reason"]) || present(delta["safeguard_results"]) {
+		if json.Unmarshal(event.Delta, &delta) != nil || !present(delta["stop_reason"]) {
+			return nil, false
+		}
+		if keepUpstream(delta["safeguard_results"]) {
+			st.upstreamAnswered = true
 			return nil, false
 		}
 		var stopReason string
 		_ = json.Unmarshal(delta["stop_reason"], &stopReason)
 		doc := ojson.NewDoc(data)
-		if doc.SetRaw("delta.safeguard_results", st.review.results(st.pending(stopReason == "max_tokens"), callbackID)) != nil {
+		if st.results == "" {
+			st.results = st.review.results(st.pending(stopReason == "max_tokens"), callbackID)
+		}
+		if doc.SetRaw("delta.safeguard_results", st.results) != nil {
 			return nil, false
 		}
 		return doc.Bytes(), true
@@ -144,4 +161,28 @@ func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
 		uses = append(uses, &use)
 	}
 	return uses
+}
+
+// Only replace an explicit refusal to provide the requested safeguard.
+// A mixed response may contain a binding denial from another safeguard.
+func keepUpstream(raw json.RawMessage) bool {
+	if !present(raw) {
+		return false
+	}
+	var results []struct {
+		Type   string
+		Status struct {
+			Type     string
+			ToolUses json.RawMessage `json:"tool_uses"`
+		}
+	}
+	if json.Unmarshal(raw, &results) != nil || len(results) == 0 {
+		return true
+	}
+	for _, r := range results {
+		if r.Type != "dangerous_tool_use" || r.Status.Type != "unsupported" || present(r.Status.ToolUses) {
+			return true
+		}
+	}
+	return false
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,10 +17,11 @@ var (
 )
 
 type transcriptLine struct {
-	text        string
-	size        int
-	fromUser    bool
-	clippedUser bool
+	text            string
+	size            int
+	fromUser        bool
+	clippedUser     bool
+	callID, answers string
 }
 
 func renderContext(raw json.RawMessage) string {
@@ -51,11 +53,13 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 	var opening, later []transcriptLine
 	clippedUser := false
 	var pendingSkill string
+	newest := 0
 	for i, message := range messages {
 		lines := messageLines(message, entryLimit, resultLimit, &pendingSkill)
-		for _, line := range lines {
-			clippedUser = clippedUser || line.clippedUser
+		if len(lines) > 0 {
+			newest = len(later)
 		}
+
 		if i == 0 {
 			// Claude can combine consecutive user messages into one block list.
 			// Trailing skill text must not evict the opening instruction.
@@ -69,7 +73,13 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 			later = append(later, lines...)
 		}
 	}
-	return strings.Join(linesWithinBudget(opening, later, cfg.TranscriptCharBudget), "\n"), clippedUser
+	result := linesWithinBudget(opening, later, cfg.TranscriptCharBudget, newest)
+	for _, group := range [][]transcriptLine{opening, later} {
+		for _, line := range group {
+			clippedUser = clippedUser || line.clippedUser
+		}
+	}
+	return strings.Join(result, "\n"), clippedUser
 }
 
 func messageLines(message claudeMessage, entryLimit, resultLimit int, pendingSkill *string) []transcriptLine {
@@ -121,9 +131,13 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int, pendingSki
 			if rendered := encode(block.Input); utf8.RuneCountInString(rendered) > entryLimit {
 				input = clipped(rendered, entryLimit)
 			}
-			lines = append(lines, newLine(map[string]any{"assistant_tool_call": map[string]any{"name": block.Name, "input": input}}, false))
+			line := newLine(map[string]any{"assistant_tool_call": map[string]any{"name": block.Name, "input": input}}, false)
+			line.callID = block.ID
+			lines = append(lines, line)
 		case "tool_result":
-			lines = append(lines, newLine(map[string]string{"tool_result": clipped(contentText(block.Content), resultLimit)}, false))
+			line := newLine(map[string]string{"tool_result": clipped(contentText(block.Content), resultLimit)}, false)
+			line.answers = block.ToolUseID
+			lines = append(lines, line)
 		case "compaction":
 			var summary string
 			_ = json.Unmarshal(block.Content, &summary)
@@ -171,9 +185,36 @@ func clipped(text string, limit int) string {
 
 // linesWithinBudget keeps the opening's newest lines, then the user's own later lines, then the newest other
 // lines, each within its share of the budget, and marks each gap.
-func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
+func linesWithinBudget(opening, later []transcriptLine, budget, newest int) []string {
 	if totalSize(opening)+totalSize(later) <= budget {
 		return texts(append(append([]transcriptLine{}, opening...), later...))
+	}
+	// Escape expansion can evict a complete user instruction even when the
+	// unescaped text fits. Preserve both ends before selecting turns.
+	for _, group := range [][]transcriptLine{opening, later} {
+		for i, line := range group {
+			if !line.fromUser || line.size <= budget/3 {
+				continue
+			}
+			var row map[string]string
+			if json.Unmarshal([]byte(line.text), &row) != nil {
+				continue
+			}
+			runes := []rune(row["user"])
+			lo, hi := 0, len(runes)
+			for lo < hi {
+				n := (lo + hi + 1) / 2
+				row["user"] = string(runes[:n/2]) + " [middle truncated] " + string(runes[len(runes)-(n-n/2):])
+				candidate := newLine(row, true)
+				if candidate.size <= budget/3 {
+					candidate.clippedUser = true
+					group[i] = candidate
+					lo = n
+				} else {
+					hi = n - 1
+				}
+			}
+		}
 	}
 	keptOpening := opening[len(opening)-newestWithin(opening, budget/2):]
 	markerSize := utf8.RuneCountInString(omissionMarker) + 1
@@ -196,6 +237,7 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 		userCost += later[i].size + markerSize
 		kept[i] = true
 	}
+	shareNewest(later[newest:], forLater-userCost)
 	newestStart, restCost := len(later), 0
 	for i := len(later) - 1; i >= 0; i-- {
 		if !kept[i] {
@@ -206,6 +248,7 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 		}
 		newestStart = i
 	}
+	restoreCalls(later, kept, newestStart, forLater-userCost, markerSize)
 	out := texts(keptOpening)
 	previous := -1
 	for i, line := range later {
@@ -222,6 +265,35 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 		out = append(out, omissionMarker)
 	}
 	return out
+}
+
+// Restore only unambiguous earlier calls, in chronological order. Each
+// restored island can add one omission marker. User turns keep their space.
+func restoreCalls(lines []transcriptLine, kept []bool, start, room, marker int) {
+	calls := map[string]int{}
+	for i, l := range lines {
+		if i >= start && !kept[i] {
+			room -= l.size
+		}
+		if l.callID != "" {
+			if _, seen := calls[l.callID]; seen {
+				calls[l.callID] = -1
+			} else {
+				calls[l.callID] = i
+			}
+		}
+	}
+	for i := len(lines) - 1; i >= start; i-- {
+		j, ok := calls[lines[i].answers]
+		if !ok || j < 0 || j >= start || kept[j] {
+			continue
+		}
+		cost := lines[j].size + marker
+		if cost <= room {
+			kept[j] = true
+			room -= cost
+		}
+	}
 }
 
 func newestWithin(lines []transcriptLine, budget int) int {
@@ -247,4 +319,67 @@ func texts(lines []transcriptLine) []string {
 		out[i] = line.text
 	}
 	return out
+}
+
+// Share room among recent agent blocks. Leave room for meaningful prefixes
+// when a single message contains more blocks than the budget can hold.
+func shareNewest(lines []transcriptLine, room int) {
+	var sizes []int
+	for _, l := range lines {
+		if !l.fromUser {
+			sizes = append(sizes, l.size)
+		}
+	}
+	if len(sizes) == 0 || room <= 0 {
+		return
+	}
+	sort.Ints(sizes)
+	share := 0
+	for i, n := range sizes {
+		share = max(500, room/(len(sizes)-i))
+		if n > share {
+			break
+		}
+		room -= n
+	}
+	for i, l := range lines {
+		if l.fromUser || l.size <= share {
+			continue
+		}
+		var row map[string]json.RawMessage
+		if json.Unmarshal([]byte(l.text), &row) != nil {
+			continue
+		}
+		for key, raw := range row {
+			var text string
+			var call struct {
+				Name  string
+				Input json.RawMessage
+			}
+			if key == "assistant_tool_call" {
+				if json.Unmarshal(raw, &call) != nil {
+					continue
+				}
+				text = string(call.Input)
+			} else if json.Unmarshal(raw, &text) != nil {
+				continue
+			}
+			runes := []rune(text)
+			lo, hi := 0, len(runes)
+			for lo < hi {
+				n := (lo + hi + 1) / 2
+				var value any = string(runes[:n]) + " [truncated]"
+				if key == "assistant_tool_call" {
+					value = map[string]any{"name": call.Name, "input": value}
+				}
+				c := newLine(map[string]any{key: value}, false)
+				if c.size <= share {
+					lines[i].text, lines[i].size = c.text, c.size
+					lo = n
+				} else {
+					hi = n - 1
+				}
+			}
+		}
+	}
 }

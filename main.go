@@ -115,12 +115,13 @@ type claudeMessage struct {
 }
 
 type contentBlock struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text"`
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Input   json.RawMessage `json:"input"`
-	Content json.RawMessage `json:"content"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	ID        string          `json:"id"`
+	ToolUseID string          `json:"tool_use_id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"`
 }
 
 type toolUse struct {
@@ -340,17 +341,10 @@ var callHost = func(method string, payload any) (json.RawMessage, error) {
 	return env.Result, nil
 }
 
-// CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
-func logWarning(callbackID, message, model string, err error, reply []byte) {
+func logWarning(callbackID, message, model string, err error) {
 	fields := map[string]any{"model": model}
 	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
 		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
-	}
-	if err != nil {
-		fields["error"] = encode(err.Error())
-	}
-	if err == nil || reply != nil {
-		message += " reply=" + encode(string(reply))
 	}
 	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": message, "fields": fields})
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -277,8 +278,8 @@ func TestStreamedResultsMarkTheLastBlockTruncatedWhenTheStreamHitMaxTokens(t *te
 func TestStreamedResultsKeepADeltaThatAlreadyCarriesResults(t *testing.T) {
 	fake := useReviewer(t, answer(t, `{"verdicts":{}}`))
 	configurePlugin(t, withReviewer)
-	unsupported := []any{map[string]any{"type": "dangerous_tool_use", "status": map[string]any{"type": "unsupported"}}}
-	last := stream(t, "claude", reviewRequest(t, textTurn("user", "list")), toolStart(t, 0, "call_ls", "Bash"), messageDelta(t, "tool_use", unsupported))
+	mixed := []any{map[string]any{"type": "dangerous_tool_use", "status": map[string]string{"type": "unsupported"}}, map[string]any{"type": "dangerous_tool_use", "status": map[string]string{"type": "available"}}}
+	last := stream(t, "claude", reviewRequest(t, textTurn("user", "list")), toolStart(t, 0, "call_ls", "Bash"), messageDelta(t, "tool_use", mixed))
 	if len(last) != 0 || len(fake.requests) != 0 {
 		t.Fatalf("final chunk = %s, reviewer calls = %d, want neither", last, len(fake.requests))
 	}
@@ -316,5 +317,57 @@ func TestRequestCompleteForgetsTheStreamState(t *testing.T) {
 	}), &out)
 	if len(out.Body) != 0 || len(fake.requests) != 0 {
 		t.Fatalf("chunk after completion = %s, reviewer calls = %d, want neither", out.Body, len(fake.requests))
+	}
+}
+
+func TestReviewUnsupportedOnly(t *testing.T) {
+	unsupported := map[string]any{"type": "dangerous_tool_use", "status": map[string]string{"type": "unsupported"}}
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprint(streamed), func(t *testing.T) {
+			original := reviewRequest(t, textTurn("user", "list"))
+			deny := answer(t, `{"verdicts":{"call_ls":{"flagged":true,"explanation":"test"}}}`)
+			var results []safeguardResult
+			if streamed {
+				useReviewer(t, deny)
+				configurePlugin(t, withReviewer)
+				results = streamResults(t, stream(t, "claude", original, toolStart(t, 0, "call_ls", "Bash"), messageDelta(t, "tool_use", []any{unsupported})))
+			} else {
+				response := claudeResponse("tool_use", lsCall)
+				response["safeguard_results"] = []any{unsupported}
+				_, body := intercept(t, withReviewer, deny, original, response)
+				results = resultsIn(t, body)
+			}
+			wantVerdicts(t, toolUsesIn(t, results), map[string]toolVerdict{"call_ls": flagged("test")})
+		})
+	}
+}
+
+func TestDuplicateToolIDCannotShareApproval(t *testing.T) {
+	fake, body := intercept(t, withReviewer, answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall, toolUseBlock("call_ls", "Edit", map[string]string{"file_path": "other"})))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error")})
+	if len(fake.requests) != 0 {
+		t.Fatal("ambiguous IDs dispatched")
+	}
+}
+
+func TestRepeatedFinalDeltaEvaluatesOnce(t *testing.T) {
+	fake := useReviewer(t, answer(t, `{"verdicts":{"id":{"flagged":true,"explanation":"denied"}}}`))
+	configurePlugin(t, withReviewer)
+	st := streamState{review: newReview(reviewRequest(t, textTurn("user", "list"))), order: []int{0}, uses: map[int]*toolUse{0: {ID: "id", Name: "Bash", Input: []byte("{}")}}}
+	delta := []byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+	a, ok := st.observe(delta, "callback")
+	b, again := st.observe(delta, "callback")
+	if !ok || !again || string(a) != string(b) || len(fake.requests) != 1 {
+		t.Fatal("repeated terminal event repeated review or changed verdict")
+	}
+}
+
+func TestUpstreamAnswerSurvivesRepeatedFinalDelta(t *testing.T) {
+	fake := useReviewer(t, answer(t, `{"verdicts":{}}`))
+	configurePlugin(t, withReviewer)
+	st := streamState{review: newReview(reviewRequest(t, textTurn("user", "list")))}
+	st.observe([]byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available"}}]}}`), "callback")
+	if _, changed := st.observe([]byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`), "callback"); changed || len(fake.requests) != 0 {
+		t.Fatal("replaced upstream decision")
 	}
 }

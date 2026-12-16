@@ -43,13 +43,13 @@ The reviewer model must be one CPA can route. If it is not, every review comes b
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. When an attempt overlaps a pending review, it uses a fresh `X-Session-Id` so CLIProxyAPI can select another eligible credential. Routing rules can still select the same credential. By default a returned error ends the review without retry.
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged. The plugin preserves existing upstream results unless every result explicitly reports an unsupported dangerous-tool review without tool decisions. A repeated terminal event reuses the review for the same action set. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. Incomplete JSON, duplicate keys, ambiguous tool IDs and incomplete responses cannot authorize actions. Retries omit the previous reply. Reviewer warnings omit raw replies and provider error bodies. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. When an attempt overlaps a pending review, it uses a fresh `X-Session-Id` so CLIProxyAPI can select another eligible credential. Routing rules can still select the same credential. By default a returned error ends the review without retry.
 
 Set `reviewer_providers: [codex, claude]` only if both providers serve the classifier alias and may receive the review context. The first attempt uses Codex. If it is still pending after 10 seconds with the default settings, Claude gets the second attempt. CLIProxyAPI selects credentials within each provider. Each provider gets at most one plugin attempt per review, subject to the retry limit. A timeout or HTTP 401, 408, 429, 500, 502, 503 or 504 can advance to the next provider immediately. A valid verdict settles that tool call. A refusal ends the review. Unresolved actions stay unavailable when all attempts fail.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 
-Claude Code handles each result as follows:
+Client behavior varies by Claude Code version. The plugin never treats an unavailable review as approval. Verify the following behavior with the installed client.
 
 | Result                                              | Claude Code                                                           |
 | --------------------------------------------------- | --------------------------------------------------------------------- |
@@ -65,6 +65,8 @@ Claude Code handles each result as follows:
 ## License
 
 This project is released under the [MIT License](LICENSE). Third-party components remain under their respective [licenses](THIRD_PARTY_NOTICES).
+
+Under budget pressure, recent blocks share space. Where space permits, the transcript restores the originating call of a retained tool result by its unique ID. The reviewer keeps both ends of oversized user instructions. Missing context can still affect decisions.
 
 For long instructions, set `transcript_char_budget` to 64000 and `transcript_entry_char_limit` to 16000. The effective entry limit cannot exceed a quarter of the total. Larger limits can increase reviewer latency and input usage. Text beyond the entry limit loses its middle. Keep the requested work and its restrictions together.
 

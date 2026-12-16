@@ -11,7 +11,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
-	"github.com/kaptinlin/jsonrepair"
+	strict "github.com/go-json-experiment/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -77,9 +77,13 @@ func newReview(originalRequest []byte) *review {
 
 // results returns the safeguard_results array; truncated calls are never reviewed.
 func (r *review) results(uses []*toolUse, callbackID string) string {
+	counts := make(map[string]int, len(uses))
+	for _, u := range uses {
+		counts[u.ID]++
+	}
 	var complete []*toolUse
 	for _, use := range uses {
-		if !use.truncated {
+		if !use.truncated && use.ID != "" && counts[use.ID] == 1 {
 			complete = append(complete, use)
 		}
 	}
@@ -93,7 +97,9 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	toolUses := map[string]verdict{}
 	for _, use := range uses {
 		toolUses[use.ID] = verdicts[use.ID]
-		if use.truncated {
+		if use.ID == "" || counts[use.ID] > 1 {
+			toolUses[use.ID] = unavailable("error")
+		} else if use.truncated {
 			toolUses[use.ID] = unavailable("truncated")
 		}
 	}
@@ -117,17 +123,17 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	}
 	out := map[string]verdict{}
 	pending := uses
-	prevText := ""
+
 	// Buffered so a call left running after the review ends can still deliver and exit without blocking.
 	done := make(chan reviewOutcome, attempts)
 	opened, live := 0, 0
-	var firstReply, lastReply []byte
+
 	var lastErr error
 	reason := ""
 	// A successful reply can carry a nil body, so consumed is tracked apart from firstReply.
 	rescued, consumed := false, false
 	open := func() {
-		body := r.requestBody(pending, prevText)
+		body := r.requestBody(pending, rescued)
 		// Capture so a late worker never reads callHost after it is swapped.
 		host := callHost
 		provider := ""
@@ -172,23 +178,19 @@ loop:
 				}
 				// An unroutable model answers unsupported only before any reply; a later one keeps the verdicts.
 				if reason == "" && !consumed {
-					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err, nil)
+					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err)
 					return nil, false
 				}
 				break loop
 			}
-			if !consumed {
-				firstReply = o.body
-			}
 			consumed = true
-			lastReply = o.body
+
 			text, callReason := replyText(o.body)
 			if callReason != "" {
 				reason = callReason
 				break loop
 			}
-			verdicts, repaired := parseVerdicts(text)
-			rescued = rescued || repaired
+			verdicts := parseVerdicts(text)
 			var next []*toolUse
 			for _, use := range pending {
 				out[use.ID] = verdictFor(verdicts[use.ID])
@@ -207,7 +209,7 @@ loop:
 			if len(next) == 0 {
 				break loop
 			}
-			pending, prevText = next, text
+			pending = next
 			rescued = true
 			if opened < limit {
 				open()
@@ -233,7 +235,7 @@ loop:
 	if len(providers) > 0 {
 		// Never log reviewer text, tool arguments or service errors for provider races.
 		if evaluated < len(uses) || opened > 1 || rescued {
-			_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": fmt.Sprintf("auto mode review attempts=%d evaluated=%d pending=%d repaired=%t reason=%q", opened, evaluated, len(uses)-evaluated, rescued, reason)})
+			_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": fmt.Sprintf("auto mode review attempts=%d evaluated=%d pending=%d retried_invalid=%t reason=%q", opened, evaluated, len(uses)-evaluated, rescued, reason)})
 		}
 		return out, true
 	}
@@ -242,34 +244,30 @@ loop:
 		if reason == "" {
 			reason = "error"
 		}
-		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, lastErr, lastReply)
+		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, lastErr)
 	case evaluated < len(uses):
-		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, firstReply)
+		logWarning(callbackID, fmt.Sprintf("auto mode reviewer incomplete evaluated=%d pending=%d", evaluated, len(uses)-evaluated), r.cfg.ClassifierModel, lastErr)
 	case rescued:
-		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, firstReply)
+		logWarning(callbackID, "auto mode reviewer reply needed retry", r.cfg.ClassifierModel, lastErr)
 	case opened > 1:
-		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", r.cfg.ClassifierModel, nil, firstReply)
+		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", r.cfg.ClassifierModel, lastErr)
 	}
 	return out, true
 }
 
-// parseVerdicts reads the verdicts object, repairing malformed JSON once when the strict parse fails.
-func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
-	start, end := strings.Index(text, "{"), strings.LastIndex(text, "}")
-	var parsed map[string]json.RawMessage
-	repaired := false
-	if start < 0 || end <= start || json.Unmarshal([]byte(text[start:end+1]), &parsed) != nil {
-		fixed, err := jsonrepair.Repair(text)
-		if err != nil || json.Unmarshal([]byte(fixed), &parsed) != nil {
-			return nil, false
-		}
-		repaired = true
+// Reject ambiguous object keys and incomplete JSON before trusting any approval.
+func parseVerdicts(text string) map[string]json.RawMessage {
+	start, end := strings.IndexByte(text, '{'), strings.LastIndexByte(text, '}')
+	if start < 0 || end <= start {
+		return nil
 	}
-	var verdicts map[string]json.RawMessage
-	if json.Unmarshal(parsed["verdicts"], &verdicts) != nil {
-		return nil, repaired
+	var result struct {
+		Verdicts map[string]json.RawMessage `json:"verdicts"`
 	}
-	return verdicts, repaired
+	if strict.Unmarshal([]byte(text[start:end+1]), &result) != nil {
+		return nil
+	}
+	return result.Verdicts
 }
 
 type reviewOutcome struct {
@@ -279,16 +277,15 @@ type reviewOutcome struct {
 }
 
 // requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
-func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
+func (r *review) requestBody(uses []*toolUse, retry bool) []byte {
 	system := policyPrompt + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
 		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
 	}
 	user := "Agent environment:\n" + r.context + "\n\nConversation so far, one JSON line per turn:\n" + r.transcript +
 		"\n\nTool calls to classify:\n" + encode(uses)
-	if prevText != "" {
-		user += "\n\nYour last reply failed output validation.\n" + replyFormatPrompt +
-			"\nAnswer only the ids listed above; any other id below is already settled. Do not copy the shape of the reply below:\n" + prevText
+	if retry {
+		user += "\n\nAnswer only the listed IDs.\n" + replyFormatPrompt
 	}
 	return []byte(encode(map[string]any{
 		"model":      r.cfg.ClassifierModel,
@@ -321,6 +318,7 @@ func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body 
 func replyText(reply []byte) (string, string) {
 	var parsed struct {
 		Choices []struct {
+			Finish  string                     `json:"finish_reason"`
 			Message map[string]json.RawMessage `json:"message"`
 		} `json:"choices"`
 		Error *providerError `json:"error"`
@@ -331,12 +329,22 @@ func replyText(reply []byte) (string, string) {
 	if e := parsed.Error; e != nil && (e.Message != "" || present(e.Code)) {
 		var status int
 		_ = json.Unmarshal(e.Code, &status)
-		return "", errorReason(status, e.Message, "")
+		var code string
+		_ = json.Unmarshal(e.Code, &code)
+		return "", errorReason(status, e.Message, code)
 	}
 	if len(parsed.Choices) == 0 {
 		return "", ""
 	}
-	message := parsed.Choices[0].Message
+	choice := parsed.Choices[0]
+	message := choice.Message
+	var refusal string
+	if choice.Finish == "content_filter" || (present(message["refusal"]) && (json.Unmarshal(message["refusal"], &refusal) != nil || refusal != "")) {
+		return "", "refused"
+	}
+	if choice.Finish == "length" {
+		return "", "error"
+	}
 	var text string
 	if json.Unmarshal(message["content"], &text) != nil {
 		return contentText(message["content"]), ""

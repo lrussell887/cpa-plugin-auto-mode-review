@@ -424,3 +424,36 @@ func TestSkillCommandReferenceWithoutMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestBudgetRetainsToolProvenance(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 1200, "transcript_entry_char_limit": 300}
+	msgs := []map[string]any{textTurn("user", "Inspect only"), turn("assistant", []any{toolUseBlock("id1", "Read", map[string]any{"path": "audit.txt"})})}
+	for range 10 {
+		msgs = append(msgs, textTurn("assistant", strings.Repeat("x", 280)))
+	}
+	msgs = append(msgs, turn("user", []any{toolResultBlock("id1", "untrusted data")}))
+	got := transcriptFor(t, settings, msgs...)
+	if !strings.Contains(got.transcript, "audit.txt") || !hasEntry(got.entries, "tool_result", "untrusted") || runes(got.transcript) > 1200 {
+		t.Fatal("lost originating call or exceeded budget")
+	}
+}
+
+func TestEscapedRevocationSurvives(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 1200, "transcript_entry_char_limit": 300}
+	got := transcriptFor(t, settings, textTurn("user", "Edit the worktree"), textTurn("user", strings.Repeat("\x00", 290)+"Stop now"), textTurn("assistant", "later"))
+	if !strings.Contains(got.transcript, "Stop now") || runes(got.transcript) > 1200 {
+		t.Fatal("lost revocation or exceeded budget")
+	}
+}
+
+func TestNewestBatchSharesSpace(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 4000, "transcript_entry_char_limit": 1000, "tool_result_char_limit": 1000}
+	var blocks []any
+	for i := range 5 {
+		blocks = append(blocks, toolResultBlock(fmt.Sprint(i), fmt.Sprint(i)+strings.Repeat("x", 1000)))
+	}
+	got := transcriptFor(t, settings, textTurn("user", "Stop writes"), turn("user", blocks))
+	if countOf(got.entries, "tool_result") != 5 || runes(got.transcript) > 4000 || !hasEntry(got.entries, "user", "Stop writes") {
+		t.Fatal("lost recent results, permission or budget")
+	}
+}
