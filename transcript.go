@@ -56,7 +56,14 @@ func renderTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool
 			clippedUser = clippedUser || line.clippedUser
 		}
 		if i == 0 {
-			opening = lines
+			// Claude can combine consecutive user messages into one block list.
+			// Trailing skill text must not evict the opening instruction.
+			end := len(lines)
+			for end > 0 && !lines[end-1].fromUser {
+				end--
+			}
+			opening = lines[:end:end]
+			later = append(later, lines[end:]...)
 		} else {
 			later = append(later, lines...)
 		}
@@ -70,7 +77,7 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 	}
 	var text string
 	if json.Unmarshal(message.Content, &text) == nil {
-		return []transcriptLine{textLine(message.Role, text, entryLimit)}
+		return []transcriptLine{message.textLine(text, entryLimit)}
 	}
 	var blocks []contentBlock
 	_ = json.Unmarshal(message.Content, &blocks)
@@ -78,7 +85,7 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
-			lines = append(lines, textLine(message.Role, block.Text, entryLimit))
+			lines = append(lines, message.textLine(block.Text, entryLimit))
 		case "tool_use":
 			var input any = block.Input
 			if rendered := encode(block.Input); utf8.RuneCountInString(rendered) > entryLimit {
@@ -96,19 +103,27 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 	return lines
 }
 
-// A Claude Code reminder is not the user's own words, so it does not get the user's share of the budget.
-func textLine(role, text string, limit int) transcriptLine {
+func (m claudeMessage) textLine(text string, limit int) transcriptLine {
+	role := m.Role
 	if role != "user" {
 		return newLine(map[string]string{role: clipped(text, limit)}, false)
 	}
-	fromUser := !strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "<system-reminder>")
+	if m.IsCompactSummary {
+		return newLine(map[string]string{"conversation_summary": clipped(text, limit)}, false)
+	}
+	// The Messages API can strip local metadata. Recognize Claude Code's
+	// wrappers per block, even when the SDK merges them with human text.
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if m.IsMeta || m.IsMetaSnake || strings.HasPrefix(trimmed, "Base directory for this skill:") || strings.HasPrefix(trimmed, "<system-reminder>") || strings.HasPrefix(trimmed, "<command-name>") || strings.HasPrefix(trimmed, "<local-command-") {
+		return newLine(map[string]string{"injected_context": clipped(text, limit)}, false)
+	}
 	over := utf8.RuneCountInString(text) > limit
 	if over {
 		runes := []rune(text)
 		text = string(runes[:limit/2]) + " [middle truncated] " + string(runes[len(runes)-(limit-limit/2):])
 	}
-	line := newLine(map[string]string{role: text}, fromUser)
-	line.clippedUser = over && fromUser
+	line := newLine(map[string]string{role: text}, true)
+	line.clippedUser = over
 	return line
 }
 

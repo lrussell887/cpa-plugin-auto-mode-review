@@ -107,8 +107,11 @@ type registration struct {
 }
 
 type claudeMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	IsMeta           bool            `json:"isMeta"`
+	IsMetaSnake      bool            `json:"is_meta"`
+	IsCompactSummary bool            `json:"isCompactSummary"`
+	Role             string          `json:"role"`
+	Content          json.RawMessage `json:"content"`
 }
 
 type contentBlock struct {
