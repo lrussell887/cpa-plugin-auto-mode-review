@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func sameApartFromResults(t *testing.T, served []byte, original map[string]any) {
@@ -645,5 +648,20 @@ func TestProviderReviewDiagnostics(t *testing.T) {
 	logs := encode(fake.logs)
 	if len(fake.logs) == 0 || strings.Contains(logs, "private") || !strings.Contains(logs, "user_clipped=true") || !strings.Contains(logs, "beta") {
 		t.Fatal("missing winning provider, missing clipping flag, or private content logged")
+	}
+}
+
+func TestReviewUsageAttribution(t *testing.T) {
+	fake := useReviewer(t, reviewerScript{})
+	handle(t, pluginabi.MethodPluginRegister, registerRequest(t, map[string]any{"classifier_model": "reviewer", "reviewer_providers": []string{"alpha"}}))
+	for _, record := range []pluginapi.UsageRecord{
+		{TraceID: "1234abcd", Provider: "alpha", Alias: "reviewer", Model: "source", APIKey: "private"},
+		{TraceID: "1234abcd", Provider: "alpha", Alias: "reviewer", Model: "source", Failed: true},
+		{TraceID: "1234abcd", Provider: "alpha", Alias: "chat", Model: "other"},
+	} {
+		handle(t, pluginabi.MethodUsageHandle, record)
+	}
+	if len(fake.logs) != 1 || fake.logs[0]["message"] != `auto mode usage trace=1234abcd provider="alpha" physical_model="source"` || strings.Contains(encode(fake.logs), "private") {
+		t.Fatal("wrong attribution")
 	}
 }

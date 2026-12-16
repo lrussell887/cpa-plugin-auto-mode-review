@@ -99,6 +99,7 @@ type registration struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	Metadata      pluginapi.Metadata `json:"metadata"`
 	Capabilities  struct {
+		UsagePlugin            bool `json:"usage_plugin"`
 		ResponseInterceptor    bool `json:"response_interceptor"`
 		StreamChunkInterceptor bool `json:"response_stream_interceptor"`
 		RequestLifecyclePlugin bool `json:"request_lifecycle_plugin"`
@@ -185,6 +186,18 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return interceptResponse(request)
 	case pluginabi.MethodResponseInterceptStreamChunk:
 		return interceptStreamChunk(request)
+	case pluginabi.MethodUsageHandle:
+		// Decode only the routing fields. A successful attempt can lose a race,
+		// so correlate it with the provider that supplied the evaluated verdict.
+		var rec struct {
+			TraceID, Provider, Model, Alias string
+			Failed                          bool
+		}
+		cfg := currentConfig.Load()
+		if cfg != nil && cfg.ClassifierModel != "" && len(cfg.ReviewerProviders) > 0 && json.Unmarshal(request, &rec) == nil && !rec.Failed && rec.Alias == cfg.ClassifierModel && safeModelID.MatchString(rec.Model) && safeModelID.MatchString(rec.Provider) && safeModelID.MatchString(rec.TraceID) {
+			_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"level": "info", "message": fmt.Sprintf("auto mode usage trace=%s provider=%q physical_model=%q", rec.TraceID, rec.Provider, rec.Model)})
+		}
+		return okEnvelope(struct{}{})
 	case pluginabi.MethodRequestComplete:
 		var completion pluginapi.RequestCompletion
 		if errUnmarshal := json.Unmarshal(request, &completion); errUnmarshal != nil {
@@ -256,6 +269,7 @@ func pluginRegistration() registration {
 			},
 		},
 	}
+	r.Capabilities.UsagePlugin = true
 	r.Capabilities.ResponseInterceptor = true
 	r.Capabilities.StreamChunkInterceptor = true
 	r.Capabilities.RequestLifecyclePlugin = true
