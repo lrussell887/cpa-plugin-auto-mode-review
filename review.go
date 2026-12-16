@@ -34,6 +34,7 @@ var (
 type providerError struct {
 	Code    json.RawMessage `json:"code"`
 	Message string          `json:"message"`
+	Type    string          `json:"type"`
 }
 
 type verdict struct {
@@ -70,7 +71,7 @@ func newReview(originalRequest []byte) *review {
 	}
 	for _, entry := range request.Safeguards {
 		if entry.Type == "dangerous_tool_use" {
-			text, cut := renderTranscript(request.Messages, cfg)
+			text, cut := protectedTranscript(request.Messages, cfg)
 			return &review{evidence: inspectHistory(request.Messages), cfg: cfg, context: renderContext(entry.ClassifierContext), transcript: text, clippedUser: cut}
 		}
 	}
@@ -334,7 +335,10 @@ func replyText(reply []byte) (string, string) {
 		} `json:"choices"`
 		Error *providerError `json:"error"`
 	}
-	if json.Unmarshal(reply, &parsed) != nil {
+	if len(reply) > 0 && strict.Unmarshal(reply, &parsed) != nil {
+		return "", "error"
+	}
+	if len(reply) == 0 {
 		return "", ""
 	}
 	if e := parsed.Error; e != nil && (e.Message != "" || present(e.Code)) {
@@ -343,6 +347,9 @@ func replyText(reply []byte) (string, string) {
 		var code string
 		_ = json.Unmarshal(e.Code, &code)
 		return "", errorReason(status, e.Message, code)
+	}
+	if len(parsed.Choices) > 1 {
+		return "", "error"
 	}
 	if len(parsed.Choices) == 0 {
 		return "", ""
@@ -390,11 +397,14 @@ func embeddedError(body []byte) error {
 	var reply struct {
 		Error *providerError `json:"error"`
 	}
-	if json.Unmarshal(body, &reply) != nil || reply.Error == nil {
+	if len(body) > 0 && strict.Unmarshal(body, &reply) != nil {
+		return errors.New("invalid reviewer envelope")
+	}
+	if reply.Error == nil {
 		return nil
 	}
 	e := reply.Error
-	if e.Message == "" && !present(e.Code) {
+	if e.Message == "" && !present(e.Code) && e.Type == "" {
 		return nil
 	}
 	status, _ := strconv.Atoi(strings.Trim(string(e.Code), "\""))
@@ -405,6 +415,9 @@ func embeddedError(body []byte) error {
 }
 
 func retryableReviewError(err error, reason string) bool {
+	if reason == "error" && structuredOverload(err) {
+		return true
+	}
 	if reason == "" || reason == "input_too_long" || reason == "timeout" {
 		return true
 	}
@@ -419,6 +432,24 @@ func retryableReviewError(err error, reason string) bool {
 	return false
 }
 
+func structuredOverload(err error) bool {
+	var envelope struct {
+		Error providerError `json:"error"`
+	}
+	if strict.Unmarshal([]byte(err.Error()), &envelope) != nil {
+		return false
+	}
+	var code string
+	_ = json.Unmarshal(envelope.Error.Code, &code)
+	for _, v := range []string{code, envelope.Error.Type} {
+		switch v {
+		case "server_is_overloaded", "overloaded_error", "rate_limit_exceeded", "rate_limit_error":
+			return true
+		}
+	}
+	return false
+}
+
 // failureReason maps a failed reviewer call to its reason, or "" when CPA cannot route the reviewer model.
 func failureReason(err error) string {
 	status := 0
@@ -429,10 +460,15 @@ func failureReason(err error) string {
 	var parsed struct {
 		Error *providerError `json:"error"`
 	}
-	_ = json.Unmarshal([]byte(body), &parsed)
+	if json.Valid([]byte(body)) && strict.Unmarshal([]byte(body), &parsed) != nil {
+		return "refused"
+	}
 	code := ""
 	if parsed.Error != nil {
 		_ = json.Unmarshal(parsed.Error.Code, &code)
+		if policyFailure(code) || policyFailure(parsed.Error.Type) {
+			return "refused"
+		}
 		if status == 400 && code == "model_not_found" && strings.HasPrefix(parsed.Error.Message, "unknown provider for model ") {
 			return ""
 		}
@@ -440,24 +476,33 @@ func failureReason(err error) string {
 	return errorReason(status, body, code)
 }
 
+func policyFailure(s string) bool {
+	switch strings.ToLower(s) {
+	case "content_policy_violation", "cyber_policy", "content_filter", "safety_violation", "refused":
+		return true
+	}
+	return false
+}
+
 // errorReason reads a provider error's status and text; the first match wins.
 func errorReason(status int, text, code string) string {
 	lower := strings.ToLower(text)
 	switch {
+	case policyFailure(code):
+		return "refused"
+	case strings.Contains(text, "invalid_request_error") && strings.Contains(text, "content_policy_violation"),
+		strings.Contains(text, "Invalid prompt") && strings.Contains(text, "violating our usage policy"),
+		strings.Contains(lower, "request was rejected as a result of the safety system"):
+		return "refused"
 	case containsAny(text, "Request Timeout Error", "Request timed out", "Timed out generating response", "The read operation timed out"):
 		return "timeout"
-	case code == "cyber_policy" || code == "content_policy_violation":
-		return "refused"
+
 	case (status == 429 && bare429.MatchString(text)) || rateLimit.MatchString(lower) || strings.Contains(lower, "service tier capacity exceeded"):
 		return "error"
 	case contextWindowExceeded(lower):
 		return "input_too_long"
 	case strings.Contains(text, "A timeout occurred"):
 		return "timeout"
-	case strings.Contains(text, "invalid_request_error") && strings.Contains(text, "content_policy_violation"),
-		strings.Contains(text, "Invalid prompt") && strings.Contains(text, "violating our usage policy"),
-		strings.Contains(lower, "request was rejected as a result of the safety system"):
-		return "refused"
 	case status == 408 || status == 504:
 		return "timeout"
 	}

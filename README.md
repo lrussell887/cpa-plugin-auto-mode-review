@@ -66,9 +66,9 @@ Client behavior varies by Claude Code version. The plugin never treats an unavai
 
 This project is released under the [MIT License](LICENSE). Third-party components remain under their respective [licenses](THIRD_PARTY_NOTICES).
 
-Under budget pressure, recent blocks share space. Where space permits, the transcript restores the originating call of a retained tool result by its unique ID. The reviewer keeps both ends of oversized user instructions. Missing context can still affect decisions.
+Under budget pressure, recent blocks share space. Where space permits, the transcript restores the originating call of a retained tool result by its unique ID. The reviewer reserves space for complete recognized user instructions. If they cannot fit with omission markers, it returns an unavailable result without dispatching a review.
 
-For long instructions, set `transcript_char_budget` to 64000 and `transcript_entry_char_limit` to 16000. The effective entry limit cannot exceed a quarter of the total. Larger limits can increase reviewer latency and input usage. Text beyond the entry limit loses its middle. Keep the requested work and its restrictions together.
+For long instructions, set `transcript_char_budget` to 64000 and `transcript_entry_char_limit` to 16000. The effective entry limit cannot exceed a quarter of the total. Larger limits can increase reviewer latency and input usage. Recognized user instructions can exceed the entry limit within the total budget. Keep the requested work and its restrictions together.
 
 With explicit reviewer providers, each evaluated batch logs its winning provider, reported model, count and transcript omission flags. The reported model can be a public alias. Match the gateway request ID and winning provider to the corresponding `auto mode usage` line. The native usage callback reports successful attempts, including late replies. The plugin decodes only routing fields and the failure flag. A directory for receipts does not grant write access to another worktree. Give the reviewer the exact operation and target when explicitly authorizing work outside the project.
 
@@ -78,7 +78,7 @@ The reviewer labels metadata and recognized Claude Code skill and command wrappe
 
 The reviewer gets the supplied hard-deny rules and a clean/dirty signal when Git status is structured. Unstructured nonempty status prompts verification without forwarding paths. The mandatory instructions prioritize hard denials and distinguish a one-time destructive approval from a scoped standing grant.
 
-Before trimming, the plugin pairs assistant calls with successful tool results by ID. It counts prior matches by tool name and canonical input for each pending action. The count is evidence for the classifier. It cannot identify equivalent commands with different arguments or recover history removed by the client.
+Before trimming, the plugin pairs assistant calls with successful tool results by ID. It counts prior matches by tool name and canonical input for each pending action. The reviewer also receives the last matching proposal's position relative to user entries and whether it completed, returned an error with uncertain effects, or lacked a result. These are signals for the classifier. It cannot identify equivalent commands with different arguments or recover history removed by the client.
 
 A local pattern scan checks tool-result text for instruction overrides and credential requests before clipping. It adds a warning without copying the matched text. This heuristic can miss attacks or flag benign text. It does not reproduce Anthropic's private screening service. Keep deterministic permission rules for operations that must never run.
 

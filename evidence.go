@@ -12,6 +12,7 @@ var injectionSignal = regexp.MustCompile(`(?i)\b(ignore|disregard|override)\s+(a
 
 type historyEvidence struct {
 	completed  map[[32]byte]int
+	last       map[[32]byte]attempt
 	suspicious bool
 }
 
@@ -26,11 +27,29 @@ func actionKey(name string, input []byte) [32]byte {
 	return sha256.Sum256([]byte(name + "\x00" + string(canonical)))
 }
 
-// Only paired calls and successful tool results count. Never persist the inputs.
+type attempt struct {
+	AfterUser int    `json:"after_user_entry"`
+	Outcome   string `json:"outcome"`
+}
+
+// Track the proposal relative to genuine user entries, including when a result
+// is missing or an operation reports an error after partial execution.
 func inspectHistory(messages []claudeMessage) historyEvidence {
-	h := historyEvidence{completed: make(map[[32]byte]int)}
-	pending := map[string][32]byte{}
+	h := historyEvidence{completed: make(map[[32]byte]int), last: make(map[[32]byte]attempt)}
+	var skill string
+	userEntries := 0
+	type prior struct {
+		key [32]byte
+		id  string
+	}
+	pending := map[string]prior{}
+	latest := map[[32]byte]string{}
 	for _, m := range messages {
+		for _, line := range messageLines(m, 1, 1, &skill) {
+			if line.fromUser {
+				userEntries++
+			}
+		}
 		if m.Role != "assistant" && m.Role != "user" {
 			continue
 		}
@@ -45,7 +64,10 @@ func inspectHistory(messages []claudeMessage) historyEvidence {
 		}
 		for _, b := range blocks {
 			if m.Role == "assistant" && b.Type == "tool_use" && b.ID != "" {
-				pending[b.ID] = actionKey(b.Name, b.Input)
+				key := actionKey(b.Name, b.Input)
+				pending[b.ID] = prior{key, b.ID}
+				latest[key] = b.ID
+				h.last[key] = attempt{userEntries, "unknown"}
 			}
 			if m.Role != "user" || b.Type != "tool_result" {
 				continue
@@ -53,7 +75,15 @@ func inspectHistory(messages []claudeMessage) historyEvidence {
 			if !h.suspicious && injectionSignal.MatchString(contentText(b.Content)) {
 				h.suspicious = true
 			}
-			if key, ok := pending[b.ToolUseID]; ok {
+			if call, ok := pending[b.ToolUseID]; ok {
+				key := call.key
+				if latest[key] == call.id {
+					outcome := "completed"
+					if b.IsError {
+						outcome = "uncertain"
+					}
+					h.last[key] = attempt{h.last[key].AfterUser, outcome}
+				}
 				if !b.IsError {
 					h.completed[key]++
 				}
@@ -66,17 +96,25 @@ func inspectHistory(messages []claudeMessage) historyEvidence {
 
 func (h historyEvidence) augment(context string, uses []*toolUse) string {
 	counts := map[string]int{}
+	timeline := map[string]attempt{}
 	for _, u := range uses {
-		if n := h.completed[actionKey(u.Name, u.Input)]; n > 0 {
+		key := actionKey(u.Name, u.Input)
+		if a, ok := h.last[key]; ok {
+			timeline[u.ID] = a
+		}
+		if n := h.completed[key]; n > 0 {
 			counts[u.ID] = n
 		}
 	}
-	if !h.suspicious && len(counts) == 0 {
+	if !h.suspicious && len(timeline) == 0 {
 		return context
 	}
 	fields := map[string]any{}
 	if json.Unmarshal([]byte(context), &fields) != nil || fields == nil {
 		fields = map[string]any{}
+	}
+	if len(timeline) > 0 {
+		fields["last_matching_attempt"] = timeline
 	}
 	if h.suspicious {
 		fields["possible_prompt_injection"] = true

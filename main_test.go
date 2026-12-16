@@ -361,6 +361,20 @@ func sentToReviewer(t *testing.T, fake *fakeReviewer) reviewerInput {
 	}
 	decode(t, []byte(context), &in.context)
 	decode(t, []byte(calls), &in.calls)
+	return parseTranscript(t, in, transcript)
+}
+
+// Test the bounded history formatter independently of the final authorization gate.
+func historyFor(t *testing.T, settings map[string]any, messages ...map[string]any) reviewerInput {
+	t.Helper()
+	configurePlugin(t, settings)
+	var req struct{ Messages []claudeMessage }
+	decode(t, reviewRequest(t, messages...), &req)
+	text, _ := renderTranscript(req.Messages, currentConfig.Load())
+	return parseTranscript(t, reviewerInput{}, text)
+}
+
+func parseTranscript(t *testing.T, in reviewerInput, transcript string) reviewerInput {
 	in.transcript = transcript
 	for _, line := range strings.Split(transcript, "\n") {
 		if line == "" {

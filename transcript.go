@@ -17,6 +17,7 @@ var (
 )
 
 type transcriptLine struct {
+	original        string
 	text            string
 	size            int
 	fromUser        bool
@@ -180,6 +181,7 @@ func (m claudeMessage) textLine(text string, limit int) transcriptLine {
 	if m.IsMeta || m.IsMetaSnake || strings.HasPrefix(trimmed, "Base directory for this skill:") || strings.HasPrefix(trimmed, "<system-reminder>") || strings.HasPrefix(trimmed, "<command-name>") || strings.HasPrefix(trimmed, "<local-command-") {
 		return newLine(map[string]string{"injected_context": clipped(text, limit)}, false)
 	}
+	original := text
 	over := utf8.RuneCountInString(text) > limit
 	if over {
 		runes := []rune(text)
@@ -187,6 +189,9 @@ func (m claudeMessage) textLine(text string, limit int) transcriptLine {
 	}
 	line := newLine(map[string]string{role: text}, true)
 	line.clippedUser = over
+	if over {
+		line.original = original
+	}
 	return line
 }
 
@@ -401,4 +406,75 @@ func shareNewest(lines []transcriptLine, room int) {
 			}
 		}
 	}
+}
+
+// Preserve complete user turns even when the ordinary transcript would
+// evict them. Reserve space for omissions before adding recent context.
+func protectedTranscript(messages []claudeMessage, cfg *pluginConfig) (string, bool) {
+	text, cut := renderTranscript(messages, cfg)
+	if !cut && !strings.Contains(text, omissionMarker) {
+		return text, false
+	}
+	var lines []transcriptLine
+	var skill string
+	count := 0
+	for _, m := range messages {
+		batch := messageLines(m, min(cfg.TranscriptEntryCharLimit, cfg.TranscriptCharBudget/4), min(cfg.ToolResultCharLimit, cfg.TranscriptCharBudget/4), &skill)
+		for i, l := range batch {
+			if l.fromUser {
+				count++
+				if l.clippedUser {
+					batch[i] = newLine(map[string]string{"user": l.original}, true)
+				}
+			}
+		}
+		lines = append(lines, batch...)
+	}
+	if !cut && strings.Count("\n"+text, "\n{\"user\":") == count {
+		return text, false
+	}
+	mark := utf8.RuneCountInString(omissionMarker) + 1
+	room := cfg.TranscriptCharBudget + 1
+	gap := false
+	for _, l := range lines {
+		if l.fromUser {
+			room -= l.size
+			gap = false
+		} else if !gap {
+			room -= mark
+			gap = true
+		}
+	}
+	if room < 0 {
+		return "", true
+	}
+	start := len(lines)
+	for start > 0 {
+		i := start - 1
+		if !lines[i].fromUser {
+			cost := lines[i].size
+			if i == 0 || lines[i-1].fromUser {
+				cost -= mark
+			}
+			if cost > room {
+				break
+			}
+			room -= cost
+		}
+		start--
+	}
+	var out []string
+	gap = false
+	for i, l := range lines {
+		if i < start && !l.fromUser {
+			if !gap {
+				out = append(out, omissionMarker)
+			}
+			gap = true
+			continue
+		}
+		out = append(out, l.text)
+		gap = false
+	}
+	return strings.Join(out, "\n"), true
 }

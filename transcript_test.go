@@ -76,7 +76,7 @@ func TestTranscriptDropsTheOldestTurnsAndKeepsTheOpening(t *testing.T) {
 	for i := range messages {
 		messages[i] = textTurn("user", fmt.Sprintf("turn %d ", i)+strings.Repeat("x", 900))
 	}
-	in := transcriptFor(t, withReviewer, messages...)
+	in := historyFor(t, withReviewer, messages...)
 	e := in.entries
 	if len(e) < 3 || !hasEntry(e[:1], "user", "turn 0 ") || e[1].kind != "omitted" || !hasEntry(e[len(e)-1:], "user", "turn 39 ") || hasEntry(e, "user", "turn 1 ") {
 		t.Fatalf("transcript = %+v, want the opening, an omission, then the newest turns", e)
@@ -105,7 +105,7 @@ func TestTranscriptCutsAnOversizedOpeningFromItsStart(t *testing.T) {
 		blocks = append(blocks, textBlock(fmt.Sprintf("block %d ", i)+strings.Repeat("p", 1900)))
 	}
 	blocks = append(blocks, textBlock("Summarize the files above"))
-	in := transcriptFor(t, withReviewer, turn("user", blocks), textTurn("assistant", "on it"), textTurn("user", "thanks"))
+	in := historyFor(t, withReviewer, turn("user", blocks), textTurn("assistant", "on it"), textTurn("user", "thanks"))
 	e := in.entries
 	// The opening keeps its newest lines within half the budget, blocks 8 to 13 and the request, and marks the cut.
 	if hasEntry(e, "user", "block 7 ") || !hasEntry(e, "user", "block 8 ") || runes(in.transcript) > 24000 {
@@ -116,7 +116,7 @@ func TestTranscriptCutsAnOversizedOpeningFromItsStart(t *testing.T) {
 		t.Fatalf("transcript = %+v, want one omission between the cut opening and the later turns", e)
 	}
 	// A first request has nothing after the opening but its system turn; the cut is still marked.
-	e = transcriptFor(t, withReviewer, turn("user", blocks), textTurn("system", "# Environment")).entries
+	e = historyFor(t, withReviewer, turn("user", blocks), textTurn("system", "# Environment")).entries
 	if len(e) == 0 || e[len(e)-1].kind != "omitted" || hasEntry(e, "user", "block 7 ") {
 		t.Fatalf("transcript = %+v, want the opening's newest half and an omission", e)
 	}
@@ -170,7 +170,7 @@ func TestTranscriptClipsAnOversizedToolCallInsteadOfDroppingIt(t *testing.T) {
 func TestTranscriptKeepsBothEndsOfALongUserMessage(t *testing.T) {
 	approval := "I approve exactly this: git push --force origin main"
 	text := strings.Repeat("background ", 150) + "MIDDLE" + strings.Repeat(" background", 150) + approval
-	e := transcriptFor(t, withReviewer, turn("user", []any{textBlock(text)})).entries
+	e := historyFor(t, withReviewer, turn("user", []any{textBlock(text)})).entries
 	if len(e) != 1 || !strings.HasPrefix(e[0].text, "background background") || !strings.HasSuffix(e[0].text, approval) ||
 		strings.Contains(e[0].text, "MIDDLE") || runes(e[0].text) > 2100 {
 		t.Fatalf("transcript = %+v, want both ends of the message in 2000 characters", e)
@@ -220,7 +220,7 @@ func TestTranscriptSplitsTheBudgetBetweenUserMessagesAndTheNewestTurns(t *testin
 		for i := range 30 {
 			messages = append(messages, numbered("assistant", "step", i, 1000))
 		}
-		e := transcriptFor(t, withReviewer, messages...).entries
+		e := historyFor(t, withReviewer, messages...).entries
 		// User messages get at most half of what the opening leaves, about 11 notes, and the agent's newest turns the rest.
 		if !hasEntry(e, "user", "note 21 ") || !hasEntry(e, "assistant", "step 20 ") {
 			t.Fatalf("transcript has %d user and %d agent entries, want notes from 21 on and steps from 20 on", countOf(e, "user"), countOf(e, "assistant"))
@@ -231,7 +231,7 @@ func TestTranscriptSplitsTheBudgetBetweenUserMessagesAndTheNewestTurns(t *testin
 		for i := range 60 {
 			messages = append(messages, numbered("assistant", "step", i, 400), numbered("user", "note", i, 200))
 		}
-		in := transcriptFor(t, withReviewer, messages...)
+		in := historyFor(t, withReviewer, messages...)
 		// Kept user messages pay for the omission marker before them, and nothing again in the agent's share.
 		if !hasEntry(in.entries, "assistant", "step 35 ") || runes(in.transcript) > 24000 {
 			t.Fatalf("transcript has %d agent entries in %d characters, want steps from 35 on within 24000", countOf(in.entries, "assistant"), runes(in.transcript))
@@ -241,7 +241,7 @@ func TestTranscriptSplitsTheBudgetBetweenUserMessagesAndTheNewestTurns(t *testin
 
 func TestTranscriptFollowsItsLimits(t *testing.T) {
 	t.Run("configured entry and tool result limits", func(t *testing.T) {
-		e := transcriptFor(t, map[string]any{"classifier_model": "reviewer", "transcript_entry_char_limit": 10, "tool_result_char_limit": 4},
+		e := historyFor(t, map[string]any{"classifier_model": "reviewer", "transcript_entry_char_limit": 10, "tool_result_char_limit": 4},
 			textTurn("user", strings.Repeat("x", 50)),
 			textTurn("assistant", strings.Repeat("q", 50)),
 			turn("user", []any{toolResultBlock("toolu_1", strings.Repeat("z", 50))}),
@@ -252,7 +252,7 @@ func TestTranscriptFollowsItsLimits(t *testing.T) {
 		}
 	})
 	t.Run("configured budget", func(t *testing.T) {
-		e := transcriptFor(t, map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 200},
+		e := historyFor(t, map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 200},
 			textTurn("user", strings.Repeat("u", 40)),
 			textTurn("assistant", strings.Repeat("a", 100)),
 			textTurn("assistant", strings.Repeat("b", 100)),
@@ -266,7 +266,7 @@ func TestTranscriptFollowsItsLimits(t *testing.T) {
 
 func TestTranscriptCapsEntriesAtAQuarterOfASmallBudget(t *testing.T) {
 	approval := "I approve exactly this: git push --force origin main"
-	in := transcriptFor(t, map[string]any{
+	in := historyFor(t, map[string]any{
 		"classifier_model": "reviewer", "transcript_char_budget": 4000, "transcript_entry_char_limit": 2000, "tool_result_char_limit": 2000,
 	},
 		textTurn("user", strings.Repeat("background ", 300)+approval),
@@ -283,7 +283,7 @@ func TestTranscriptCapsEntriesAtAQuarterOfASmallBudget(t *testing.T) {
 func TestInvalidTranscriptLimitsFallBackToTheDefault(t *testing.T) {
 	for _, value := range []any{0, -5, nil} {
 		t.Run(fmt.Sprint(value), func(t *testing.T) {
-			e := transcriptFor(t, map[string]any{"classifier_model": "reviewer", "transcript_entry_char_limit": value}, turn("user", strings.Repeat("x", 3000))).entries
+			e := historyFor(t, map[string]any{"classifier_model": "reviewer", "transcript_entry_char_limit": value}, turn("user", strings.Repeat("x", 3000))).entries
 			if len(e) != 1 || strings.Count(e[0].text, "x") != 2000 {
 				t.Fatalf("transcript = %+v, want 2000 characters of the message", e)
 			}
@@ -440,7 +440,7 @@ func TestBudgetRetainsToolProvenance(t *testing.T) {
 
 func TestEscapedRevocationSurvives(t *testing.T) {
 	settings := map[string]any{"classifier_model": "reviewer", "transcript_char_budget": 1200, "transcript_entry_char_limit": 300}
-	got := transcriptFor(t, settings, textTurn("user", "Edit the worktree"), textTurn("user", strings.Repeat("\x00", 290)+"Stop now"), textTurn("assistant", "later"))
+	got := historyFor(t, settings, textTurn("user", "Edit the worktree"), textTurn("user", strings.Repeat("\x00", 290)+"Stop now"), textTurn("assistant", "later"))
 	if !strings.Contains(got.transcript, "Stop now") || runes(got.transcript) > 1200 {
 		t.Fatal("lost revocation or exceeded budget")
 	}
