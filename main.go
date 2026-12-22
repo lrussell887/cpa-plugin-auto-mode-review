@@ -71,12 +71,11 @@ import (
 )
 
 const (
-	pluginName                      = "auto-mode-review"
-	defaultTranscriptCharBudget     = 24000
-	defaultTranscriptEntryCharLimit = 2000
-	defaultToolResultCharLimit      = 500
-	defaultReviewerTimeout          = 30 * time.Second
-	defaultReviewerMaxRetries       = 2
+	pluginName = "auto-mode-review"
+	// Per call. A review can make several in a row, and together they must stay under Claude Code's stream idle limit.
+	defaultReviewerTimeout = 60 * time.Second
+	// Reasoning counts against this, so it leaves room for a reasoning model.
+	reviewerMaxTokens = 10240
 )
 
 var (
@@ -85,13 +84,8 @@ var (
 )
 
 type pluginConfig struct {
-	ClassifierModel          string        `yaml:"classifier_model"`
-	ClassifierPrompt         string        `yaml:"classifier_prompt"`
-	TranscriptCharBudget     int           `yaml:"transcript_char_budget"`
-	TranscriptEntryCharLimit int           `yaml:"transcript_entry_char_limit"`
-	ToolResultCharLimit      int           `yaml:"tool_result_char_limit"`
-	ReviewerTimeout          time.Duration `yaml:"reviewer_timeout"`
-	ReviewerMaxRetries       *int          `yaml:"reviewer_max_retries"`
+	ClassifierModel string        `yaml:"classifier_model"`
+	ReviewerTimeout time.Duration `yaml:"reviewer_timeout"`
 }
 
 type registration struct {
@@ -110,19 +104,20 @@ type claudeMessage struct {
 }
 
 type contentBlock struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text"`
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Input   json.RawMessage `json:"input"`
-	Content json.RawMessage `json:"content"`
-}
-
-type toolUse struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
-	truncated bool
+	ToolUseID string          `json:"tool_use_id"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
+}
+
+type toolUse struct {
+	ID, Name string
+	Input    json.RawMessage
+	reason   string // set when the call did not arrive whole
 }
 
 func main() {}
@@ -208,10 +203,6 @@ func configure(raw []byte) error {
 		return errUnmarshal
 	}
 	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
-	cfg.ClassifierPrompt = strings.TrimSpace(cfg.ClassifierPrompt)
-	cfg.TranscriptCharBudget = positiveOr(cfg.TranscriptCharBudget, defaultTranscriptCharBudget)
-	cfg.TranscriptEntryCharLimit = positiveOr(cfg.TranscriptEntryCharLimit, defaultTranscriptEntryCharLimit)
-	cfg.ToolResultCharLimit = positiveOr(cfg.ToolResultCharLimit, defaultToolResultCharLimit)
 	if cfg.ReviewerTimeout <= 0 {
 		cfg.ReviewerTimeout = defaultReviewerTimeout
 	}
@@ -219,29 +210,17 @@ func configure(raw []byte) error {
 	return nil
 }
 
-func positiveOr(value, fallback int) int {
-	if value > 0 {
-		return value
-	}
-	return fallback
-}
-
 func pluginRegistration() registration {
 	r := registration{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.4",
+			Version:          "0.3.0",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
-				{Name: "classifier_prompt", Type: pluginapi.ConfigFieldTypeString, Description: "Replaces the reviewer's policy; the reply format is always appended."},
-				{Name: "transcript_char_budget", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptCharBudget, Description: "Characters of conversation the reviewer reads."},
-				{Name: "transcript_entry_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptEntryCharLimit, Description: "Characters kept from each message, earlier tool call and compaction summary."},
-				{Name: "tool_result_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultToolResultCharLimit, Description: "Characters kept from each tool result."},
-				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Wall-clock budget for one review, including retries."},
-				{Name: "reviewer_max_retries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxRetries, Description: "Extra reviewer attempts. 0 disables retry."},
+				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call. A review makes one to three."},
 			},
 		},
 	}
@@ -320,8 +299,7 @@ func logWarning(callbackID, message, model string, err error, reply []byte) {
 	}
 	if err != nil {
 		fields["error"] = encode(err.Error())
-	}
-	if err == nil || reply != nil {
+	} else {
 		message += " reply=" + encode(string(reply))
 	}
 	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": message, "fields": fields})
