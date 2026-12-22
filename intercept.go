@@ -32,14 +32,18 @@ func interceptResponse(raw []byte) ([]byte, error) {
 		StopReason       string          `json:"stop_reason"`
 		SafeguardResults json.RawMessage `json:"safeguard_results"`
 	}
-	r := newReview(req.OriginalRequest)
+	r := newReview(req.OriginalRequest, req.RequestHeaders)
 	if r == nil || json.Unmarshal(req.Body, &response) != nil || present(response.SafeguardResults) {
 		return okEnvelope(pluginapi.ResponseInterceptResponse{})
 	}
 	var uses []*toolUse
 	for i, block := range response.Content {
 		if block.Type == "tool_use" {
-			uses = append(uses, &toolUse{ID: block.ID, Name: block.Name, Input: block.Input, truncated: response.StopReason == "max_tokens" && i == len(response.Content)-1})
+			use := &toolUse{ID: block.ID, Name: block.Name, Input: block.Input}
+			if response.StopReason == "max_tokens" && i == len(response.Content)-1 {
+				use.reason = "truncated"
+			}
+			uses = append(uses, use)
 		}
 	}
 	doc := ojson.NewDoc(req.Body)
@@ -59,7 +63,7 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 	}
 	if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
 		if req.SourceFormat == "claude" {
-			if r := newReview(req.OriginalRequest); r != nil {
+			if r := newReview(req.OriginalRequest, req.RequestHeaders); r != nil {
 				streams.Store(req.RequestID, &streamState{review: r, uses: map[int]*toolUse{}, arguments: map[int]string{}})
 			}
 		}
@@ -69,13 +73,14 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 	if !ok {
 		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
 	}
+	state := value.(*streamState)
 	// Each Claude stream chunk from CPA is whole SSE events; only a data line can change.
 	lines := bytes.SplitAfter(req.Body, []byte("\n"))
 	changed := false
 	for i, line := range lines {
 		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
 			data = bytes.TrimSpace(data)
-			if stamped, ok := value.(*streamState).observe(data, req.HostCallbackID); ok {
+			if stamped, ok := state.observe(data, req.HostCallbackID); ok {
 				lines[i] = bytes.Replace(line, data, stamped, 1)
 				changed = true
 			}
@@ -129,15 +134,17 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	return nil, false
 }
 
-// pending is the message's tool calls; the last block of a max_tokens stop and unparseable arguments are marked truncated.
+// pending is the message's tool calls. A max_tokens stop cuts off the last block.
 func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
 	uses := make([]*toolUse, 0, len(st.order))
 	for _, index := range st.order {
 		use := *st.uses[index]
 		arguments := st.arguments[index]
 		switch {
-		case hitMaxTokens && index == st.lastIndex, arguments != "" && !json.Valid([]byte(arguments)):
-			use.truncated = true
+		case hitMaxTokens && index == st.lastIndex:
+			use.reason = "truncated"
+		case arguments != "" && !json.Valid([]byte(arguments)):
+			use.reason = "input_unparsed"
 		case arguments != "":
 			use.Input = json.RawMessage(arguments)
 		}

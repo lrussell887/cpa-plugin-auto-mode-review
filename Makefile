@@ -14,6 +14,6 @@ else
 PLUGIN_EXT := so
 endif
 
-auto-mode-review.$(PLUGIN_EXT): $(wildcard *.go) go.mod go.sum
+auto-mode-review.$(PLUGIN_EXT): $(wildcard *.go policy/*.md) go.mod go.sum
 	GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build -buildmode=c-shared -o $@ .
 	rm -f auto-mode-review.h
