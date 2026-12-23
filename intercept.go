@@ -12,7 +12,7 @@ type streamState struct {
 	review    *review
 	uses      map[int]*toolUse
 	order     []int
-	arguments map[int]string
+	arguments map[int][]byte
 	lastIndex int
 }
 
@@ -64,7 +64,7 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 	if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
 		if req.SourceFormat == "claude" {
 			if r := newReview(req.OriginalRequest, req.RequestHeaders); r != nil {
-				streams.Store(req.RequestID, &streamState{review: r, uses: map[int]*toolUse{}, arguments: map[int]string{}})
+				streams.Store(req.RequestID, &streamState{review: r, uses: map[int]*toolUse{}, arguments: map[int][]byte{}})
 			}
 		}
 		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
@@ -115,7 +115,7 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 			PartialJSON string `json:"partial_json"`
 		}
 		if st.uses[event.Index] != nil && json.Unmarshal(event.Delta, &delta) == nil {
-			st.arguments[event.Index] += delta.PartialJSON
+			st.arguments[event.Index] = append(st.arguments[event.Index], delta.PartialJSON...)
 		}
 	case "message_delta":
 		var delta map[string]json.RawMessage
@@ -143,10 +143,10 @@ func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
 		switch {
 		case hitMaxTokens && index == st.lastIndex:
 			use.reason = "truncated"
-		case arguments != "" && !json.Valid([]byte(arguments)):
+		case len(arguments) > 0 && !json.Valid(arguments):
 			use.reason = "input_unparsed"
-		case arguments != "":
-			use.Input = json.RawMessage(arguments)
+		case len(arguments) > 0:
+			use.Input = arguments
 		}
 		uses = append(uses, &use)
 	}
