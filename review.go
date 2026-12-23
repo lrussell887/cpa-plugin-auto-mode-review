@@ -105,13 +105,18 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 // judge adds a verdict for every pending call. It returns false when CPA cannot route the reviewer model.
 func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callbackID string) bool {
 	// The pre-screen can only allow; whatever it does not clear gets the full review.
-	replies, _, reason := r.ask(pending, preScreenPrompt, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
+	replies, text, reason := r.ask(pending, preScreenPrompt, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
 	if reason == "unsupported" {
 		return false
 	}
+	// An allow among prose may be a quote or come with doubts, so it counts only when the whole reply repairs to an object
+	// with one key. After a missing brace, prose becomes another key.
+	var whole map[string]json.RawMessage
+	fixed, err := jsonrepair.Repair(text)
+	bare := err == nil && json.Unmarshal([]byte(fixed), &whole) == nil && len(whole) == 1
 	pending = slices.DeleteFunc(pending, func(use *toolUse) bool {
 		v := replies[use.ID]
-		if v.Flagged == nil || *v.Flagged {
+		if !bare || v.Flagged == nil || *v.Flagged {
 			return false
 		}
 		verdicts[use.ID] = notFlagged
