@@ -72,8 +72,10 @@ import (
 
 const (
 	pluginName = "auto-mode-review"
-	// Per call. A review can make several in a row, and together they must stay under Claude Code's stream idle limit.
+	// Per call. CPA sets no time limit on a model call.
 	defaultReviewerTimeout = 60 * time.Second
+	// Per stage, the pre-screen and the full review.
+	defaultReviewerMaxTries = 5
 	// Reasoning counts against this, so it leaves room for a reasoning model.
 	reviewerMaxTokens = 10240
 )
@@ -84,8 +86,9 @@ var (
 )
 
 type pluginConfig struct {
-	ClassifierModel string        `yaml:"classifier_model"`
-	ReviewerTimeout time.Duration `yaml:"reviewer_timeout"`
+	ClassifierModel  string        `yaml:"classifier_model"`
+	ReviewerTimeout  time.Duration `yaml:"reviewer_timeout"`
+	ReviewerMaxTries int           `yaml:"reviewer_max_tries"`
 }
 
 type registration struct {
@@ -206,6 +209,9 @@ func configure(raw []byte) error {
 	if cfg.ReviewerTimeout <= 0 {
 		cfg.ReviewerTimeout = defaultReviewerTimeout
 	}
+	if cfg.ReviewerMaxTries <= 0 {
+		cfg.ReviewerMaxTries = defaultReviewerMaxTries
+	}
 	currentConfig.Store(cfg)
 	return nil
 }
@@ -220,7 +226,8 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
-				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call. A review makes one to three."},
+				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call."},
+				{Name: "reviewer_max_tries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxTries, Description: "Maximum tries for each stage of a review."},
 			},
 		},
 	}
