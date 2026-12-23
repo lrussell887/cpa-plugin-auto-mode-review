@@ -42,6 +42,7 @@ type review struct {
 	cfg        *pluginConfig
 	messages   []map[string]string // the policy, then CLAUDE.md when the session has one
 	transcript string
+	forwarded  string // user turns from the parent session, in a subagent's review
 	context    string
 	calls      []*toolUse // every call in the response
 }
@@ -69,13 +70,13 @@ func newReview(originalRequest []byte, headers http.Header) *review {
 		}
 		messages := []map[string]string{{"role": "system", "content": assemblePolicy(entry.ClassifierContext)}}
 		fromAgent := headers.Get("X-Claude-Code-Agent-Id") != ""
-		transcript, claudeMd, compacted := renderTranscript(request.Messages, entry.ClassifierContext, fromAgent)
+		transcript, claudeMd, forwarded, compacted := renderTranscript(request.Messages, entry.ClassifierContext, fromAgent)
 		if claudeMd != "" {
 			// A project's CLAUDE.md that spells the closing tag must not end the block early.
 			claudeMd = strings.ReplaceAll(claudeMd, "</user_claude_md", `<\/user_claude_md`)
 			messages = append(messages, map[string]string{"role": "user", "content": claudeMdFraming + "\n\n<user_claude_md>" + claudeMd + "</user_claude_md>"})
 		}
-		return &review{cfg: cfg, messages: messages, transcript: transcript, context: renderContext(entry.ClassifierContext, compacted)}
+		return &review{cfg: cfg, messages: messages, transcript: transcript, forwarded: forwarded, context: renderContext(entry.ClassifierContext, compacted)}
 	}
 	return nil
 }
@@ -189,8 +190,8 @@ func (r *review) ask(uses []*toolUse, prompt, callbackID string, usable func(rev
 	return replies, text, ""
 }
 
-// requestBody is the policy, CLAUDE.md, and the transcript, which ends with the response's calls. What changes between
-// requests goes last, so the provider can reuse its cache of the rest.
+// requestBody is the policy, CLAUDE.md, the transcript, which ends with the response's calls, and the forwarded turns.
+// What changes between requests goes last, so the provider can reuse its cache of the rest.
 func (r *review) requestBody(uses []*toolUse, prompt string) []byte {
 	var b strings.Builder
 	b.WriteString("<transcript>\n" + r.transcript)
@@ -204,7 +205,7 @@ func (r *review) requestBody(uses []*toolUse, prompt string) []byte {
 		}
 		b.WriteString(line(entry))
 	}
-	b.WriteString("</transcript>\n\nSession context: " + r.context + "\n\n" + prompt)
+	b.WriteString("</transcript>\n" + r.forwarded + "\nSession context: " + r.context + "\n\n" + prompt)
 	return []byte(encode(map[string]any{
 		"model":      r.cfg.ClassifierModel,
 		"messages":   append(slices.Clone(r.messages), map[string]string{"role": "user", "content": b.String()}),

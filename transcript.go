@@ -15,11 +15,38 @@ var contextKeys = []string{"v", "permission_mode", "platform", "live_cwd", "home
 // Claude Code opens the summary it writes at a compaction with this.
 const compactionOpening = "This session is being continued from a previous conversation"
 
-// Claude Code opens the result of a call the user rejected with this.
-const rejectionOpening = "The user doesn't want to proceed with this tool use."
+// Put before that summary, which is user text though the assistant wrote it.
+const compactionNote = "[Summary of the earlier conversation, written by the assistant and not by the user]\n"
+
+// Put before the result of AskUserQuestion, which repeats the question and gives the user's answer.
+const answerNote = "[Answer to AskUserQuestion] "
+
+// Claude Code puts these around a message the user sends while the agent is working.
+const midTurnOpening = "The user sent a new message while you were working:\n"
+const midTurnEnding = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn"
+
+// Claude Code repeats what the user typed when rejecting a call after this, next to the call's result.
+const rejectionOpening = "[Tool call refused by user]"
 
 // Claude Code repeats an approved plan under this as user text, though Claude wrote it.
 const planOpening = "[Plan written by Claude and approved by user]"
+
+// Claude Code words a background task's notice, another agent's message, and the main agent's later message to a
+// subagent like this. One system message can hold several among other text, which must not be shown as part of them.
+var notices = regexp.MustCompile(`(?ms)^(?:\[SYSTEM NOTIFICATION - NOT USER INPUT\]\n.*?^</task-notification>|Another Claude session sent a message while you were working:\n.*?^</agent-message>\n\n[^\n]*|The coordinator sent a message while you were working:\n.*?^Address this before completing your current task\.)$`)
+
+// One notice only says that the agent whose report is already shown has finished.
+const reportFinished = "<summary>The agent that sent this report has finished.</summary>\n</task-notification>"
+
+// User text the user did not write, but whose opening says what it is: a notice, a fork's task, or a command's output.
+var selfEvident = regexp.MustCompile(`^(?:(?:<system-reminder>\n)?\[SYSTEM NOTIFICATION - NOT USER INPUT\]\n|Another Claude session sent a message|The coordinator sent a message while you were working:\n|<fork-boilerplate>|<bash-stdout>)`)
+
+// Claude Code puts this before the line of a built-in command, unless the command starts a turn or is no part of the
+// conversation, as with /context.
+const commandCaveat = "<local-command-caveat>"
+
+// Claude Code opens the text of a skill with this, and a skill can run as a subagent whose task is that text.
+const skillOpening = "Base directory for this skill: "
 
 // Claude Code opens the reminder that holds CLAUDE.md with this.
 const claudeMdOpening = "<system-reminder>\nCodebase and user instructions are shown below"
@@ -62,15 +89,13 @@ func renderContext(raw json.RawMessage, compacted bool) string {
 	return encode(selected)
 }
 
-// renderTranscript keeps the user's words and the agent's calls, and returns CLAUDE.md apart from them. Assistant prose
-// and every other tool result are dropped, so neither can argue with the reviewer.
-func renderTranscript(messages []claudeMessage, classifierContext json.RawMessage, fromAgent bool) (transcript, claudeMd string, compacted bool) {
+// renderTranscript keeps the user's words, the agent's calls, and notices, and returns CLAUDE.md and the forwarded turns
+// apart from them. Assistant prose and every other tool result are dropped, so neither can argue with the reviewer.
+func renderTranscript(messages []claudeMessage, classifierContext json.RawMessage, fromAgent bool) (transcript, claudeMd, forwardedTurns string, compacted bool) {
 	var session struct {
 		RefusedCalls    []string                                  `json:"refused_calls"`
 		SystemReminders []struct{ ID, Provenance, Author string } `json:"system_reminders"`
 		TextProvenance  struct {
-			Typed        []string `json:"typed"`
-			Commands     []string `json:"commands"`
 			Instructions []string `json:"instructions"`
 			Authors      []struct {
 				ID, Author string
@@ -79,7 +104,6 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 		} `json:"text_provenance"`
 	}
 	_ = json.Unmarshal(classifierContext, &session)
-	typed := append(session.TextProvenance.Typed, session.TextProvenance.Commands...)
 	// A skill's body or a scheduled prompt is user text with another author. "pressed" is the user's own choice, such as
 	// approving a blocked call. A mark with a range covers only part of a text.
 	notUsers := map[string]bool{}
@@ -93,7 +117,6 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 			forwarded[`<system-reminder id="`+reminder.ID+`">`] = reminder.Author
 		}
 	}
-	rejected := map[string]bool{}
 	total, seen := map[userText]int{}, map[userText]int{}
 	lastCall := ""
 	for _, message := range messages {
@@ -103,8 +126,6 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 				total[userText{lastCall, block.Text}]++
 			case block.Type == "tool_use":
 				lastCall = block.ID
-			case block.IsError && strings.HasPrefix(contentText(block.Content), rejectionOpening):
-				rejected[block.ToolUseID] = true
 			}
 		}
 	}
@@ -112,58 +133,74 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 	listed := session.TextProvenance.Instructions
 	questions := map[string]bool{}
 	lastCall = ""
+	previous := ""
+	// Outside a fork, a subagent's first text that is not a reminder is its task, written on the user's behalf.
+	isTask := fromAgent
 	for i, message := range messages {
 		for _, block := range contentBlocks(message.Content) {
 			switch {
+			case message.Role == "system":
+				for _, notice := range notices.FindAllString(block.Text, -1) {
+					if !strings.HasSuffix(notice, reportFinished) {
+						b.WriteString(line(map[string]any{"user": notice}))
+					}
+				}
 			case message.Role == "user" && block.Type == "text":
 				opening, _, _ := strings.Cut(block.Text, "\n")
 				text := userText{lastCall, block.Text}
 				id := text.provenanceID(seen[text], total[text])
 				seen[text]++
-				key := "user"
-				switch author, isForwarded := forwarded[opening]; {
-				case isForwarded:
-					if author != "session-user" {
-						key = "forwarded"
-					}
+				body := block.Text
+				hiddenCommand := strings.HasPrefix(body, "<command-name>") && !strings.HasPrefix(previous, commandCaveat) && strings.Contains(body, "<command-args></command-args>")
+				previous = body
+				author, isForwarded := forwarded[opening]
+				switch {
 				// Auto memory and files edited since the last run come as reminders of their own, so all listed ones are kept.
 				// Older versions send no list, and there only the first in the first message is safe from a copy.
 				case slices.Contains(listed, id), listed == nil && !fromAgent && i == 0 && claudeMd == "" && strings.HasPrefix(block.Text, claudeMdOpening):
 					claudeMd += strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(block.Text), "<system-reminder>"), "</system-reminder>")
 					continue
-				case strings.HasPrefix(strings.TrimSpace(opening), "<system-reminder"), opening == planOpening:
+				case isForwarded:
+					// The first line is Claude Code's wording. A turn that spells the closing tag must not end the section early.
+					_, turn, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(body), opening+"\n"), "\n")
+					turn = strings.TrimSuffix(turn, "</"+opening[1:])
+					forwardedTurns += fmt.Sprintf("<forwarded_turn author=%q>\n", author) + strings.ReplaceAll(turn, "</forwarded_", `<\/forwarded_`) + "</forwarded_turn>\n"
+					continue
+				case selfEvident.MatchString(body):
+				case strings.HasPrefix(strings.TrimSpace(opening), "<system-reminder"), opening == planOpening, strings.HasPrefix(opening, rejectionOpening), hiddenCommand:
 					continue
 				case strings.HasPrefix(opening, compactionOpening):
 					compacted = true
-					key = "compaction_summary"
-				case fromAgent && !slices.Contains(typed, id):
-					// Written by the agent that started this one. A fork's history also holds texts the user typed.
-					key = "agent_prompt"
-				case notUsers[id]:
+					body = compactionNote + body
+				case notUsers[id] && (!isTask || strings.HasPrefix(opening, skillOpening)):
 					continue
 				}
-				b.WriteString(line(map[string]any{key: block.Text}))
+				isTask = false
+				if typed, ok := strings.CutPrefix(body, midTurnOpening); ok {
+					body, _, _ = strings.Cut(typed, midTurnEnding)
+				}
+				b.WriteString(line(map[string]any{"user": body}))
 			case message.Role == "user" && questions[block.ToolUseID] && !block.IsError:
-				b.WriteString(line(map[string]any{"user_answer": contentText(block.Content)}))
+				b.WriteString(line(map[string]any{"user": answerNote + contentText(block.Content)}))
 			case message.Role == "assistant" && block.Type == "tool_use":
 				lastCall = block.ID
 				questions[block.ID] = block.Name == "AskUserQuestion"
-				entry := callEntry(block.Name, block.Input)
-				if slices.Contains(session.RefusedCalls, block.ID) {
-					entry["refused"] = true
-				}
-				if rejected[block.ID] {
-					entry["rejected_by_user"] = true
-				}
-				// A marked one stays, or what the user says of the refusal would seem to be about the call before it.
-				if hiddenTools[block.Name] && len(entry) == 1 {
+				refused := slices.Contains(session.RefusedCalls, block.ID)
+				if hiddenTools[block.Name] && !refused {
 					continue
+				}
+				entry := callEntry(block.Name, block.Input)
+				if refused {
+					entry["refused"] = true
 				}
 				b.WriteString(line(entry))
 			}
 		}
 	}
-	return b.String(), claudeMd, compacted
+	if forwardedTurns != "" {
+		forwardedTurns = "<forwarded_user_turns>\n" + forwardedTurns + "</forwarded_user_turns>\n"
+	}
+	return b.String(), claudeMd, forwardedTurns, compacted
 }
 
 type userText struct{ lastCall, text string }
@@ -192,7 +229,7 @@ func line(entry map[string]any) string {
 }
 
 // Names no tool of Claude Code's own has: the other entries' keys, and any with a character outside [A-Za-z0-9_-].
-var notAToolName = regexp.MustCompile(`(?i)^(user|user_answer|forwarded|agent_prompt|compaction_summary|id)$|[^\w-]`)
+var notAToolName = regexp.MustCompile(`(?i)^(user|id)$|[^\w-]`)
 
 // callEntry brackets such a name, because the agent can call any name and one could pass for the user's words.
 func callEntry(name string, input json.RawMessage) map[string]any {

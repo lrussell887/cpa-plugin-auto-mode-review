@@ -251,6 +251,7 @@ type reviewerInput struct {
 	system   string
 	claudeMd string
 	prompt   string
+	turns    string // the forwarded user turns, between the transcript and the session context
 	context  map[string]any
 	entries  []string // settled transcript lines as sent
 	calls    []string // ids of the calls to judge
@@ -280,10 +281,12 @@ func sentToReviewer(t *testing.T, fake *fakeReviewer, i int) reviewerInput {
 	if last == 2 {
 		in.claudeMd = body.Messages[1].Content
 	}
-	transcript, rest, ok := strings.Cut(strings.TrimPrefix(in.prompt, "<transcript>\n"), "</transcript>\n\nSession context: ")
+	transcript, rest, _ := strings.Cut(strings.TrimPrefix(in.prompt, "<transcript>\n"), "</transcript>\n")
+	turns, rest, ok := strings.Cut(rest, "\nSession context: ")
 	if !ok {
 		t.Fatalf("reviewer prompt = %q, want a transcript then the session context", in.prompt)
 	}
+	in.turns = turns
 	context, _, _ := strings.Cut(rest, "\n")
 	decode(t, []byte(context), &in.context)
 	for _, entry := range strings.Split(strings.TrimSuffix(transcript, "\n"), "\n") {
