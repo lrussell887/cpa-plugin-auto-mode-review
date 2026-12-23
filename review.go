@@ -105,52 +105,79 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 
 // judge adds a verdict for every pending call. It returns false when CPA cannot route the reviewer model.
 func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callbackID string) bool {
-	// The pre-screen can only allow; whatever it does not clear gets the full review.
-	replies, text, reason := r.ask(pending, preScreenPrompt, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
+	// The pre-screen can only allow, never block.
+	screened, reason := r.collect(pending, preScreenPrompt, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
 	if reason == "unsupported" {
 		return false
 	}
-	// An allow among prose may be a quote or come with doubts, so it counts only when the whole reply repairs to an object
-	// with one key. After a missing brace, prose becomes another key.
-	var whole map[string]json.RawMessage
-	fixed, err := jsonrepair.Repair(text)
-	bare := err == nil && json.Unmarshal([]byte(fixed), &whole) == nil && len(whole) == 1
 	pending = slices.DeleteFunc(pending, func(use *toolUse) bool {
-		v := replies[use.ID]
-		if !bare || v.Flagged == nil || *v.Flagged {
+		v := screened[use.ID]
+		if v.Flagged == nil || *v.Flagged {
 			return false
 		}
 		verdicts[use.ID] = notFlagged
 		return true
 	})
-
-	usable := func(v reviewerVerdict) bool {
-		return v.Flagged != nil && (!*v.Flagged || slices.Contains(categories, v.Category))
-	}
-	prompt := fullReviewPrompt
-	for attempt := 0; attempt < 2 && len(pending) > 0; attempt++ {
-		var text string
-		if replies, text, reason = r.ask(pending, prompt, callbackID, usable); reason != "" {
-			break
-		}
-		pending = slices.DeleteFunc(pending, func(use *toolUse) bool {
-			v := replies[use.ID]
-			if !usable(v) {
-				return false
-			}
-			verdicts[use.ID] = v.wire()
-			return true
+	var reviewed map[string]reviewerVerdict
+	// Any other failure ends the review: the client may be gone, and nothing would cancel another call.
+	if reason == "" || reason == "refused" {
+		reviewed, reason = r.collect(pending, fullReviewPrompt, callbackID, func(v reviewerVerdict) bool {
+			return v.Flagged != nil && (!*v.Flagged || slices.Contains(categories, v.Category))
 		})
-		prompt = fullReviewPrompt + "\n\n" + reAskPrompt + "\n" + text
 	}
 	// Past the pre-screen, an unroutable model fails this review and not the session.
 	if reason == "" || reason == "unsupported" {
 		reason = "error"
 	}
 	for _, use := range pending {
-		verdicts[use.ID] = unavailable(reason)
+		if v, ok := reviewed[use.ID]; ok {
+			verdicts[use.ID] = v.wire()
+		} else {
+			verdicts[use.ID] = unavailable(reason)
+		}
 	}
 	return true
+}
+
+// collect asks for a usable verdict on every call, and again for those a reply leaves out. It returns the verdicts by id
+// and why it stopped early, if it did. Retrying any error but a timeout is up to CPA.
+func (r *review) collect(uses []*toolUse, prompt, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string) {
+	verdicts := map[string]reviewerVerdict{}
+	uses = slices.Clone(uses)
+	request := prompt
+	var replies map[string]reviewerVerdict
+	var text, reason string
+	for try := 0; try < r.cfg.ReviewerMaxTries && len(uses) > 0; try++ {
+		replies, text, reason = r.ask(uses, request, callbackID, usable)
+		// The full review reasons first and may just be slow, so its first request gets a second try after a timeout.
+		if reason == "timeout" && prompt == fullReviewPrompt && try == 0 {
+			continue
+		}
+		if reason != "" {
+			break
+		}
+		uses = slices.DeleteFunc(uses, func(use *toolUse) bool {
+			v := replies[use.ID]
+			if !usable(v) {
+				return false
+			}
+			// An allow among prose may be a quote or come with doubts, so the pre-screen leaves that call to the full review.
+			if prompt == preScreenPrompt && !bare(text) {
+				v.Flagged = new(true)
+			}
+			verdicts[use.ID] = v
+			return true
+		})
+		request = prompt + "\n\n" + reAskPrompt + "\n" + text
+	}
+	return verdicts, reason
+}
+
+// bare reports whether the whole reply repairs to an object with one key. After a missing brace, prose becomes another key.
+func bare(text string) bool {
+	var whole map[string]json.RawMessage
+	fixed, err := jsonrepair.Repair(text)
+	return err == nil && json.Unmarshal([]byte(fixed), &whole) == nil && len(whole) == 1
 }
 
 // ask makes one reviewer call and returns its verdicts by id and its text, or the reason there are none.

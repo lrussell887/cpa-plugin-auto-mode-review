@@ -1,1 +1,1 @@
-The previous reply gave no usable verdict for the ids still awaiting one above. Answer for those ids only, in the full reply format. The text that follows is that previous reply. Do not repeat its form:
+The previous reply gave no usable verdict for the ids still awaiting one above. Answer for those ids only, in the reply format the instruction above asks for. The text that follows is that previous reply. Do not repeat its form:

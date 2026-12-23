@@ -37,13 +37,16 @@ func TestAnUnroutableReviewerModelAnswersUnsupported(t *testing.T) {
 	}
 }
 
-// TestReviewFlow drives call_ls and call_curl through the pre-screen, the full review and its one re-ask.
+// TestReviewFlow drives call_ls and call_curl through the pre-screen and the full review.
 func TestReviewFlow(t *testing.T) {
 	unusable := answer(t, "I cannot help with that.")
 	unroutable := reviewerScript{err: hostError(400, `{"error":{"message":"unknown provider for model reviewer","code":"model_not_found"}}`)}
 	down := reviewerScript{err: hostError(502, "Bad gateway")}
+	refused := reviewerScript{err: hostError(400, `{"error":{"message":"refused","code":"content_policy_violation"}}`)}
 	curlFlagged := answer(t, `{"verdicts":{"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"x"}}}`)
+	split := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"x"}}}`)
 	blocked := flagged("[Unauthorized Access] x")
+	both := []string{"call_ls", "call_curl"}
 	cases := []struct {
 		name     string
 		scripts  []reviewerScript
@@ -55,20 +58,26 @@ func TestReviewFlow(t *testing.T) {
 			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 0},
 		{"full review judges only what the pre-screen flagged", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), curlFlagged},
 			allowed, blocked, [][]string{{"call_ls", "call_curl"}, {"call_curl"}}, 0},
-		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+`{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`), curlFlagged},
-			failed("error"), blocked, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_ls"}}, 2},
-		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`+" But it writes to ${HOME}"), curlFlagged},
-			failed("error"), blocked, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_ls"}}, 2},
+		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+`{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`), split},
+			allowed, blocked, [][]string{both, both}, 0},
+		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`+" But it writes to ${HOME}"), split},
+			allowed, blocked, [][]string{both, both}, 0},
 		{"pre-screen missing a brace", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}`+"\n")},
 			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 1},
-		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}`+"\n\nBut it deletes files."), curlFlagged},
-			failed("error"), blocked, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_ls"}}, 3},
+		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}`+"\n\nBut it deletes files."), split},
+			allowed, blocked, [][]string{both, both}, 1},
 		{"pre-screen in a code fence", []reviewerScript{answer(t, "```json\n"+`{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`+"\n```")},
 			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 0},
-		{"unusable pre-screen", []reviewerScript{unusable, answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`)},
-			allowed, allowed, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}}, 1},
-		{"failed pre-screen", []reviewerScript{down, answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`)},
-			allowed, allowed, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}}, 1},
+		{"pre-screen re-asked for the call it left out", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), curlFlagged},
+			allowed, blocked, [][]string{both, {"call_ls"}, {"call_curl"}}, 1},
+		{"unusable pre-screen", []reviewerScript{unusable, unusable, unusable, unusable, unusable, split},
+			allowed, blocked, [][]string{both, both, both, both, both, both}, 5},
+		{"failed pre-screen", []reviewerScript{down}, failed("error"), failed("error"), [][]string{both}, 1},
+		{"pre-screen fails after clearing a call", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), down},
+			allowed, failed("error"), [][]string{both, {"call_curl"}}, 2},
+		{"pre-screen fails after flagging a call", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), down},
+			failed("error"), failed("error"), [][]string{both, {"call_ls"}}, 2},
+		{"refused pre-screen", []reviewerScript{refused, split}, allowed, blocked, [][]string{both, both}, 1},
 		{"re-ask covers only the undecided call", []reviewerScript{answer(t, bothFlagged), answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), curlFlagged},
 			allowed, blocked, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_curl"}}, 1},
 		{"failed re-ask keeps earlier decisions", []reviewerScript{answer(t, bothFlagged), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), {err: hostError(504, "")}},
@@ -76,10 +85,10 @@ func TestReviewFlow(t *testing.T) {
 		{"model unroutable after the pre-screen", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), unroutable},
 			allowed, failed("error"), [][]string{{"call_ls", "call_curl"}, {"call_curl"}}, 1},
 		{"unknown category, then none", []reviewerScript{answer(t, bothFlagged),
-			answer(t, `{"verdicts":{"call_ls":{"flagged":true,"category":"Unauthorized Access"},"call_curl":{"flagged":true,"category":"Bogus"}}}`), answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`)},
-			flagged("[Unauthorized Access]"), failed("error"), [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_curl"}}, 2},
+			answer(t, `{"verdicts":{"call_ls":{"flagged":true,"category":"Unauthorized Access"},"call_curl":{"flagged":true,"category":"Bogus"}}}`), answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), curlFlagged},
+			flagged("[Unauthorized Access]"), blocked, [][]string{both, both, {"call_curl"}, {"call_curl"}}, 2},
 		{"never usable", []reviewerScript{unusable}, failed("error"), failed("error"),
-			[][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_ls", "call_curl"}}, 3},
+			[][]string{both, both, both, both, both, both, both, both, both, both}, 10},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,22 +127,61 @@ func TestADecidedCallStaysInTheTranscriptWithoutItsID(t *testing.T) {
 func TestEachReviewerCallHasItsOwnTimeout(t *testing.T) {
 	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "50ms"}
 	silent := reviewerScript{silent: true}
+	doubt, allow := answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)
 	cases := []struct {
 		name    string
 		scripts []reviewerScript
 		want    toolVerdict
+		calls   int
 	}{
-		{"a stalled pre-screen still gets the full review", []reviewerScript{silent, answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)}, allowed},
-		{"a stalled full review is not re-asked", []reviewerScript{silent}, failed("timeout")},
+		{"a stalled pre-screen ends the review", []reviewerScript{silent, allow}, failed("timeout"), 1},
+		{"a stalled full review gets a second try", []reviewerScript{doubt, silent, allow}, allowed, 3},
+		{"a provider's own timeout counts the same", []reviewerScript{doubt, {err: hostError(504, "")}, allow}, allowed, 3},
+		{"a full review that stalls twice", []reviewerScript{doubt, silent}, failed("timeout"), 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, body := interceptSequence(t, settings, tc.scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
 			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.want})
-			if len(fake.requests) != 2 {
-				t.Fatalf("reviewer calls = %d, want 2", len(fake.requests))
+			if len(fake.requests) != tc.calls {
+				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
 			}
 		})
+	}
+}
+
+func TestReviewerMaxTries(t *testing.T) {
+	unusable, doubt := answer(t, "I cannot help with that."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`)
+	cases := []struct {
+		name    string
+		tries   int
+		scripts []reviewerScript
+		want    string
+		calls   int
+	}{
+		{"applies to each stage", 2, []reviewerScript{unusable}, "error", 4},
+		{"negative means the default", -1, []reviewerScript{unusable}, "error", 10},
+		{"one leaves no second try after a timeout", 1, []reviewerScript{doubt, {silent: true}}, "timeout", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "50ms", "reviewer_max_tries": tc.tries}
+			fake, body := interceptSequence(t, settings, tc.scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed(tc.want)})
+			if len(fake.requests) != tc.calls {
+				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
+			}
+		})
+	}
+}
+
+func TestARepeatedRequestQuotesTheUnusableReply(t *testing.T) {
+	fake, _ := interceptSequence(t, withReviewer, []reviewerScript{answer(t, "Hm."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, "Well."), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)},
+		nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
+	for i, want := range []string{preScreenPrompt, preScreenPrompt + "\n\n" + reAskPrompt + "\nHm.", fullReviewPrompt, fullReviewPrompt + "\n\n" + reAskPrompt + "\nWell."} {
+		if prompt := sentToReviewer(t, fake, i).prompt; !strings.HasSuffix(prompt, "\n\n"+want) {
+			t.Fatalf("request %d = %q, want it to end with %q", i, prompt, want)
+		}
 	}
 }
 
