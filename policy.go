@@ -19,16 +19,12 @@ func policyFile(name string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func policyEntries(name string) []string {
-	return strings.Split(policyFile(name), "\n\n")
-}
-
 var (
 	systemPrompt       = policyFile("system_prompt.md")
-	defaultEnvironment = policyEntries("environment.md")
-	defaultAllow       = policyEntries("allow.md")
-	defaultSoftDeny    = policyEntries("soft_deny.md")
-	defaultHardDeny    = policyEntries("hard_deny.md")
+	defaultEnvironment = policyFile("environment.md")
+	defaultAllow       = policyFile("allow.md")
+	defaultSoftDeny    = policyFile("soft_deny.md")
+	defaultHardDeny    = policyFile("hard_deny.md")
 	replyFormatPrompt  = policyFile("reply_format.md")
 	claudeMdFraming    = policyFile("claude_md.md")
 	preScreenPrompt    = policyFile("pre_screen.md")
@@ -84,13 +80,13 @@ func assemblePolicy(classifierContext json.RawMessage) string {
 
 // expandDefaults splices the built-ins in place of the first $defaults and drops the rest. An empty list means
 // unset and keeps the built-ins; treating it as a replacement would strip the policy.
-func expandDefaults(user, defaults []string) string {
+func expandDefaults(user []string, defaults string) string {
 	if len(user) == 0 {
-		return strings.Join(defaults, "\n\n")
+		return defaults
 	}
 	if i := slices.Index(user, "$defaults"); i >= 0 {
+		user[i] = defaults
 		user = slices.DeleteFunc(user, func(entry string) bool { return entry == "$defaults" })
-		user = slices.Insert(user, i, defaults...)
 	}
 	return strings.Join(user, "\n\n")
 }
