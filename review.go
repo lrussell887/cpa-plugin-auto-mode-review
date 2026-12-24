@@ -70,13 +70,13 @@ func newReview(originalRequest []byte, headers http.Header) *review {
 		}
 		messages := []map[string]string{{"role": "system", "content": assemblePolicy(entry.ClassifierContext)}}
 		fromAgent := headers.Get("X-Claude-Code-Agent-Id") != ""
-		transcript, claudeMd, forwarded, compacted := renderTranscript(request.Messages, entry.ClassifierContext, fromAgent)
+		transcript, claudeMd, forwarded := renderTranscript(request.Messages, entry.ClassifierContext, fromAgent)
 		if claudeMd != "" {
 			// A project's CLAUDE.md that spells the closing tag must not end the block early.
 			claudeMd = strings.ReplaceAll(claudeMd, "</user_claude_md", `<\/user_claude_md`)
 			messages = append(messages, map[string]string{"role": "user", "content": claudeMdFraming + "\n\n<user_claude_md>" + claudeMd + "</user_claude_md>"})
 		}
-		return &review{cfg: cfg, messages: messages, transcript: transcript, forwarded: forwarded, context: renderContext(entry.ClassifierContext, compacted)}
+		return &review{cfg: cfg, messages: messages, transcript: transcript, forwarded: forwarded, context: renderContext(entry.ClassifierContext)}
 	}
 	return nil
 }
