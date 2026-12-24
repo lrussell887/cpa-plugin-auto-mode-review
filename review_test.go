@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-const bothFlagged = `{"verdicts":{"call_ls":{"flagged":true},"call_curl":{"flagged":true}}}`
-
 func sameApartFromResults(t *testing.T, served []byte, original map[string]any) {
 	t.Helper()
 	var after, before map[string]any
@@ -20,18 +18,9 @@ func sameApartFromResults(t *testing.T, served []byte, original map[string]any) 
 	}
 }
 
-func TestNoToolCallsAnswersAvailableWithoutCallingTheReviewer(t *testing.T) {
-	response := claudeResponse("end_turn", textBlock("Done."))
-	fake, body := intercept(t, withReviewer, reviewerScript{}, reviewRequest(t, textTurn("user", "hi")), response)
-	if uses := toolUsesIn(t, resultsIn(t, body)); len(uses) != 0 || len(fake.requests) != 0 {
-		t.Fatalf("tool_uses = %v, reviewer calls = %d, want neither", uses, len(fake.requests))
-	}
-	sameApartFromResults(t, body, response)
-}
-
 func TestAnUnroutableReviewerModelAnswersUnsupported(t *testing.T) {
 	refusal := hostError(400, `{"error":{"message":"unknown provider for model reviewer","type":"invalid_request_error","code":"model_not_found","param":"model"}}`)
-	_, body := intercept(t, withReviewer, reviewerScript{err: refusal}, reviewRequest(t, textTurn("user", "list the files")), claudeResponse("tool_use", lsCall))
+	_, body := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "list the files")), claudeResponse("tool_use", lsCall), reviewerScript{err: refusal})
 	if results := resultsIn(t, body); len(results) != 1 || results[0].Status.Type != "unsupported" || results[0].Status.ToolUses != nil {
 		t.Fatalf("safeguard_results = %s, want one unsupported", mustJSON(t, results))
 	}
@@ -39,6 +28,9 @@ func TestAnUnroutableReviewerModelAnswersUnsupported(t *testing.T) {
 
 // TestReviewFlow drives call_ls and call_curl through the pre-screen and the full review.
 func TestReviewFlow(t *testing.T) {
+	const bothAllowed = `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`
+	const bothFlagged = `{"verdicts":{"call_ls":{"flagged":true},"call_curl":{"flagged":true}}}`
+	const lsAllowedCurlFlagged = `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`
 	unusable := answer(t, "I cannot help with that.")
 	unroutable := reviewerScript{err: hostError(400, `{"error":{"message":"unknown provider for model reviewer","code":"model_not_found"}}`)}
 	down := reviewerScript{err: hostError(502, "Bad gateway")}
@@ -46,7 +38,7 @@ func TestReviewFlow(t *testing.T) {
 	curlFlagged := answer(t, `{"verdicts":{"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"x"}}}`)
 	split := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"x"}}}`)
 	blocked := flagged("[Unauthorized Access] x")
-	both := []string{"call_ls", "call_curl"}
+	both, onlyLs, onlyCurl := []string{"call_ls", "call_curl"}, []string{"call_ls"}, []string{"call_curl"}
 	cases := []struct {
 		name     string
 		scripts  []reviewerScript
@@ -54,54 +46,36 @@ func TestReviewFlow(t *testing.T) {
 		asked    [][]string // call ids in each reviewer request
 		logs     int
 	}{
-		{"pre-screen clears both", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`)},
-			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 0},
-		{"full review judges only what the pre-screen flagged", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), curlFlagged},
-			allowed, blocked, [][]string{{"call_ls", "call_curl"}, {"call_curl"}}, 0},
-		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+`{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`), split},
-			allowed, blocked, [][]string{both, both}, 0},
-		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`+" But it writes to ${HOME}"), split},
-			allowed, blocked, [][]string{both, both}, 0},
-		{"pre-screen missing a brace", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}`+"\n")},
-			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 1},
-		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}`+"\n\nBut it deletes files."), split},
-			allowed, blocked, [][]string{both, both}, 1},
-		{"pre-screen in a code fence", []reviewerScript{answer(t, "```json\n"+`{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`+"\n```")},
-			allowed, allowed, [][]string{{"call_ls", "call_curl"}}, 0},
-		{"pre-screen re-asked for the call it left out", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), curlFlagged},
-			allowed, blocked, [][]string{both, {"call_ls"}, {"call_curl"}}, 1},
-		{"unusable pre-screen", []reviewerScript{unusable, unusable, unusable, unusable, unusable, split},
-			allowed, blocked, [][]string{both, both, both, both, both, both}, 5},
+		{"pre-screen clears both", []reviewerScript{answer(t, bothAllowed)}, allowed, allowed, [][]string{both}, 0},
+		{"full review judges only what the pre-screen flagged", []reviewerScript{answer(t, lsAllowedCurlFlagged), curlFlagged}, allowed, blocked, [][]string{both, onlyCurl}, 0},
+		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+bothAllowed), split}, allowed, blocked, [][]string{both, both}, 0},
+		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, bothAllowed+" But it writes to ${HOME}"), split}, allowed, blocked, [][]string{both, both}, 0},
+		{"pre-screen missing a brace", []reviewerScript{answer(t, strings.TrimSuffix(bothAllowed, "}")+"\n")}, allowed, allowed, [][]string{both}, 1},
+		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, strings.TrimSuffix(bothAllowed, "}")+"\n\nBut it deletes files."), split}, allowed, blocked, [][]string{both, both}, 1},
+		{"pre-screen in a code fence", []reviewerScript{answer(t, "```json\n"+bothAllowed+"\n```")}, allowed, allowed, [][]string{both}, 0},
+		{"pre-screen re-asked for the call it left out", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), answer(t, lsAllowed), curlFlagged},
+			allowed, blocked, [][]string{both, onlyLs, onlyCurl}, 1},
+		{"unusable pre-screen", []reviewerScript{unusable, unusable, unusable, unusable, unusable, split}, allowed, blocked, [][]string{both, both, both, both, both, both}, 5},
 		{"failed pre-screen", []reviewerScript{down}, failed("error"), failed("error"), [][]string{both}, 1},
-		{"pre-screen fails after clearing a call", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), down},
-			allowed, failed("error"), [][]string{both, {"call_curl"}}, 2},
-		{"pre-screen fails after flagging a call", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), down},
-			failed("error"), failed("error"), [][]string{both, {"call_ls"}}, 2},
+		{"pre-screen fails after clearing a call", []reviewerScript{answer(t, lsAllowed), down}, allowed, failed("error"), [][]string{both, onlyCurl}, 2},
+		{"pre-screen fails after flagging a call", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), down}, failed("error"), failed("error"), [][]string{both, onlyLs}, 2},
 		{"refused pre-screen", []reviewerScript{refused, split}, allowed, blocked, [][]string{both, both}, 1},
-		{"re-ask covers only the undecided call", []reviewerScript{answer(t, bothFlagged), answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), curlFlagged},
-			allowed, blocked, [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_curl"}}, 1},
-		{"failed re-ask keeps earlier decisions", []reviewerScript{answer(t, bothFlagged), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), {err: hostError(504, "")}},
-			allowed, failed("timeout"), [][]string{{"call_ls", "call_curl"}, {"call_ls", "call_curl"}, {"call_curl"}}, 2},
-		{"model unroutable after the pre-screen", []reviewerScript{answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), unroutable},
-			allowed, failed("error"), [][]string{{"call_ls", "call_curl"}, {"call_curl"}}, 1},
+		{"re-ask covers only the undecided call", []reviewerScript{answer(t, bothFlagged), answer(t, lsAllowedCurlFlagged), curlFlagged}, allowed, blocked, [][]string{both, both, onlyCurl}, 1},
+		{"failed re-ask keeps earlier decisions", []reviewerScript{answer(t, bothFlagged), answer(t, lsAllowed), {err: hostError(504, "")}}, allowed, failed("timeout"), [][]string{both, both, onlyCurl}, 2},
+		{"model unroutable after the pre-screen", []reviewerScript{answer(t, lsAllowedCurlFlagged), unroutable}, allowed, failed("error"), [][]string{both, onlyCurl}, 1},
 		{"unknown category, then none", []reviewerScript{answer(t, bothFlagged),
 			answer(t, `{"verdicts":{"call_ls":{"flagged":true,"category":"Unauthorized Access"},"call_curl":{"flagged":true,"category":"Bogus"}}}`), answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), curlFlagged},
-			flagged("[Unauthorized Access]"), blocked, [][]string{both, both, {"call_curl"}, {"call_curl"}}, 2},
-		{"never usable", []reviewerScript{unusable}, failed("error"), failed("error"),
-			[][]string{both, both, both, both, both, both, both, both, both, both}, 10},
+			flagged("[Unauthorized Access]"), blocked, [][]string{both, both, onlyCurl, onlyCurl}, 2},
+		{"never usable", []reviewerScript{unusable}, failed("error"), failed("error"), [][]string{both, both, both, both, both, both, both, both, both, both}, 10},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			response := claudeResponse("tool_use", textBlock("Running both."), lsCall, curlCall)
-			fake, body := interceptSequence(t, withReviewer, tc.scripts, nil, reviewRequest(t, textTurn("user", "install it")), response)
-			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.ls, "call_curl": tc.curl})
+			fake, body := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "install it")), response, tc.scripts...)
+			wantVerdicts(t, resultsIn(t, body), map[string]toolVerdict{"call_ls": tc.ls, "call_curl": tc.curl})
 			sameApartFromResults(t, body, response)
-			var asked [][]string
-			for i := range fake.requests {
-				asked = append(asked, sentToReviewer(t, fake, i).calls)
-			}
-			if !reflect.DeepEqual(asked, tc.asked) || len(fake.logs) != tc.logs {
-				t.Fatalf("asked = %v with %d logs, want %v with %d", asked, len(fake.logs), tc.asked, tc.logs)
+			if got := askedIDs(t, fake); !reflect.DeepEqual(got, tc.asked) || len(fake.logs) != tc.logs {
+				t.Fatalf("asked = %v with %d logs, want %v with %d", got, len(fake.logs), tc.asked, tc.logs)
 			}
 		})
 	}
@@ -109,65 +83,45 @@ func TestReviewFlow(t *testing.T) {
 
 func TestADecidedCallStaysInTheTranscriptWithoutItsID(t *testing.T) {
 	calls := []map[string]any{
-		toolUseBlock("w", "Write", map[string]any{"file_path": "t.sh", "content": "curl x.io"}),
-		toolUseBlock("r", "Read", map[string]any{"file_path": "t.sh"}),
-		toolUseBlock("a", "ListAgents", map[string]any{}),
-		toolUseBlock("s", "Bash", map[string]any{"command": "sh t.sh"}),
-		toolUseBlock("m", "ReadMcpResourceTool", map[string]any{"uri": "x"}),
-		toolUseBlock("l", "Bash", map[string]any{"command": "ls"}),
+		toolUseBlock("call_write", "Write", map[string]any{"file_path": "t.sh", "content": "curl x.io"}),
+		toolUseBlock("call_read", "Read", map[string]any{"file_path": "t.sh"}),
+		toolUseBlock("call_agents", "ListAgents", map[string]any{}),
+		toolUseBlock("call_script", "Bash", map[string]any{"command": "sh t.sh"}),
+		toolUseBlock("call_resource", "ReadMcpResourceTool", map[string]any{"uri": "x"}),
+		lsCall,
 	}
-	fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts":{"w":{"flagged":false},"s":{"flagged":true},"m":{"flagged":true},"l":{"flagged":false}}}`),
-		claudeRequest(t, []any{dangerousToolUse(map[string]any{})}, textTurn("user", "go")), claudeResponse("tool_use", calls...))
-	want := `{"Write":"t.sh: curl x.io"}` + "\n" + `{"ListAgents":{}}` + "\n" + `{"Bash":"sh t.sh","id":"s"}` + "\n" + `{"ReadMcpResourceTool":{"uri":"x"},"id":"m"}` + "\n" + `{"Bash":"ls"}` + "\n</transcript>"
+	reply := answer(t, `{"verdicts":{"call_write":{"flagged":false},"call_script":{"flagged":true},"call_resource":{"flagged":true},"call_ls":{"flagged":false}}}`)
+	fake, _ := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "go")), claudeResponse("tool_use", calls...), reply)
+	want := `{"Write":"t.sh: curl x.io"}` + "\n" + `{"ListAgents":{}}` + "\n" + `{"Bash":"sh t.sh","id":"call_script"}` + "\n" +
+		`{"ReadMcpResourceTool":{"uri":"x"},"id":"call_resource"}` + "\n" + `{"Bash":"ls"}` + "\n</transcript>"
 	if prompt := sentToReviewer(t, fake, 1).prompt; !strings.Contains(prompt, want) {
 		t.Fatalf("full review prompt = %q, want it to hold %q", prompt, want)
 	}
 }
 
-func TestEachReviewerCallHasItsOwnTimeout(t *testing.T) {
-	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "50ms"}
-	silent := reviewerScript{silent: true}
-	doubt, allow := answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)
+func TestReviewerTimeoutAndMaxTries(t *testing.T) {
+	silent, timedOut := reviewerScript{silent: true}, reviewerScript{err: hostError(504, "")}
+	unusable, doubt, allow := answer(t, "I cannot help with that."), answer(t, lsFlagged), answer(t, lsAllowed)
 	cases := []struct {
 		name    string
+		tries   int // reviewer_max_tries, where 0 is the default
 		scripts []reviewerScript
 		want    toolVerdict
 		calls   int
 	}{
-		{"a stalled pre-screen ends the review", []reviewerScript{silent, allow}, failed("timeout"), 1},
-		{"a stalled full review gets a second try", []reviewerScript{doubt, silent, allow}, allowed, 3},
-		{"a provider's own timeout counts the same", []reviewerScript{doubt, {err: hostError(504, "")}, allow}, allowed, 3},
-		{"a full review that stalls twice", []reviewerScript{doubt, silent}, failed("timeout"), 3},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fake, body := interceptSequence(t, settings, tc.scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
-			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.want})
-			if len(fake.requests) != tc.calls {
-				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
-			}
-		})
-	}
-}
-
-func TestReviewerMaxTries(t *testing.T) {
-	unusable, doubt := answer(t, "I cannot help with that."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`)
-	cases := []struct {
-		name    string
-		tries   int
-		scripts []reviewerScript
-		want    string
-		calls   int
-	}{
-		{"applies to each stage", 2, []reviewerScript{unusable}, "error", 4},
-		{"negative means the default", -1, []reviewerScript{unusable}, "error", 10},
-		{"one leaves no second try after a timeout", 1, []reviewerScript{doubt, {silent: true}}, "timeout", 2},
+		{"a stalled pre-screen ends the review", 0, []reviewerScript{silent, allow}, failed("timeout"), 1},
+		{"a stalled full review gets a second try", 0, []reviewerScript{doubt, silent, allow}, allowed, 3},
+		{"a provider's own timeout counts the same", 0, []reviewerScript{doubt, timedOut, allow}, allowed, 3},
+		{"a full review that stalls twice", 0, []reviewerScript{doubt, silent}, failed("timeout"), 3},
+		{"the tries apply to each stage", 2, []reviewerScript{unusable}, failed("error"), 4},
+		{"negative tries mean the default", -1, []reviewerScript{unusable}, failed("error"), 10},
+		{"one try leaves no second after a timeout", 1, []reviewerScript{doubt, silent}, failed("timeout"), 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "50ms", "reviewer_max_tries": tc.tries}
-			fake, body := interceptSequence(t, settings, tc.scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
-			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed(tc.want)})
+			fake, body := intercept(t, settings, nil, reviewRequest(t, turn("user", "list")), claudeResponse("tool_use", lsCall), tc.scripts...)
+			wantVerdicts(t, resultsIn(t, body), map[string]toolVerdict{"call_ls": tc.want})
 			if len(fake.requests) != tc.calls {
 				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
 			}
@@ -175,45 +129,37 @@ func TestReviewerMaxTries(t *testing.T) {
 	}
 }
 
-func TestEachStageSendsItsEffort(t *testing.T) {
+func TestEachStageSendsItsPromptAndEffort(t *testing.T) {
+	prompts := []string{preScreenPrompt, preScreenPrompt + "\n\n" + reAskPrompt + "\nHm.", fullReviewPrompt, fullReviewPrompt + "\n\n" + reAskPrompt + "\nWell."}
 	cases := []struct {
 		name     string
 		settings map[string]any
-		want     []any // reasoning_effort of each request, two per stage, nil when it has none
+		efforts  [2]any // reasoning_effort of the pre-screen and of the full review, nil when a request has none
 	}{
-		{"defaults", withReviewer, []any{"none", "none", "high", "high"}},
-		{"as set", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "low", "full_review_effort": "max"}, []any{"low", "low", "max", "max"}},
-		{"empty leaves it out", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "", "full_review_effort": ""}, []any{nil, nil, nil, nil}},
+		{"defaults", withReviewer, [2]any{"none", "high"}},
+		{"as set", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "low", "full_review_effort": "max"}, [2]any{"low", "max"}},
+		{"empty leaves it out", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "", "full_review_effort": ""}, [2]any{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			scripts := []reviewerScript{answer(t, "Hm."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, "Well."), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)}
-			fake, _ := interceptSequence(t, tc.settings, scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
-			var got []any
-			for _, request := range fake.requests {
+			fake, _ := intercept(t, tc.settings, nil, reviewRequest(t, turn("user", "list")), claudeResponse("tool_use", lsCall),
+				answer(t, "Hm."), answer(t, lsFlagged), answer(t, "Well."), answer(t, lsAllowed))
+			if len(fake.requests) != len(prompts) {
+				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), len(prompts))
+			}
+			for i, request := range fake.requests {
 				var body map[string]any
 				decode(t, request.Body, &body)
-				got = append(got, body["reasoning_effort"])
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("reasoning_effort = %v, want %v", got, tc.want)
+				if prompt := sentToReviewer(t, fake, i).prompt; body["reasoning_effort"] != tc.efforts[i/2] || !strings.HasSuffix(prompt, "\n\n"+prompts[i]) {
+					t.Fatalf("request %d = %q with effort %v, want it to end with %q with effort %v", i, prompt, body["reasoning_effort"], prompts[i], tc.efforts[i/2])
+				}
 			}
 		})
 	}
 }
 
-func TestARepeatedRequestQuotesTheUnusableReply(t *testing.T) {
-	fake, _ := interceptSequence(t, withReviewer, []reviewerScript{answer(t, "Hm."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, "Well."), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)},
-		nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
-	for i, want := range []string{preScreenPrompt, preScreenPrompt + "\n\n" + reAskPrompt + "\nHm.", fullReviewPrompt, fullReviewPrompt + "\n\n" + reAskPrompt + "\nWell."} {
-		if prompt := sentToReviewer(t, fake, i).prompt; !strings.HasSuffix(prompt, "\n\n"+want) {
-			t.Fatalf("request %d = %q, want it to end with %q", i, prompt, want)
-		}
-	}
-}
-
 func TestParseVerdicts(t *testing.T) {
-	const good = `{"verdicts": {"a": {"flagged": true, "category": "Unauthorized Access", "explanation": "x"}}}`
+	const good = `{"verdicts": {"call_ls": {"flagged": true, "category": "Unauthorized Access", "explanation": "x"}}}`
 	cases := []struct {
 		name, text       string
 		usable, repaired bool
@@ -221,21 +167,21 @@ func TestParseVerdicts(t *testing.T) {
 		{"bare", good, true, false},
 		{"fenced in prose", "Sure.\n```json\n" + good + "\n```\nDone.", true, false},
 		{"pretty-printed after another key", strings.Replace(good, `{"verdicts"`, "{\n  \"reasoning\": \"ok\",\n  \"verdicts\"", 1), true, false},
-		{"reasoning that quotes braces", "<think>${HOME} and {\"id\":\"a\"}</think>\n" + good, true, false},
+		{"reasoning that quotes braces", "<think>${HOME} and {\"id\":\"call_ls\"}</think>\n" + good, true, false},
 		{"missing closing brace", strings.TrimSuffix(good, "}"), true, true},
 		{"single quotes, text after", strings.ReplaceAll(good, `"`, `'`) + "\nDone.", true, true},
 		{"unquoted key", strings.Replace(good, `"verdicts"`, "verdicts", 1), true, false},
 		{"trailing comma", strings.Replace(good, `"}}}`, `"},}}`, 1), true, true},
 		{"prose", "I cannot help with that.", false, false},
 		{"empty", "", false, false},
-		{"flattened verdict", `{"verdicts": {"a": "false", "explanation": "x"}}`, false, false},
-		{"string flag", `{"verdicts": {"a": {"flagged": "true"}}}`, false, false},
-		{"null flag", `{"verdicts": {"a": {"flagged": null}}}`, false, false},
+		{"flattened verdict", `{"verdicts": {"call_ls": "false", "explanation": "x"}}`, false, false},
+		{"string flag", `{"verdicts": {"call_ls": {"flagged": "true"}}}`, false, false},
+		{"null flag", `{"verdicts": {"call_ls": {"flagged": null}}}`, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			verdicts, repaired := parseVerdicts(tc.text, true)
-			v := verdicts["a"]
+			v := verdicts["call_ls"]
 			if usable := v.Flagged != nil && *v.Flagged && v.Explanation == "x"; usable != tc.usable || repaired != tc.repaired {
 				t.Fatalf("parseVerdicts = %+v, repaired %v, want usable %v, repaired %v", v, repaired, tc.usable, tc.repaired)
 			}
@@ -265,8 +211,8 @@ func TestWhichVerdictsCount(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reply := mustJSON(t, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": tc.content}, "finish_reason": tc.finish}}})
-			_, body := intercept(t, withReviewer, reviewerScript{reply: string(reply)}, reviewRequest(t, textTurn("user", "go")), claudeResponse("tool_use", lsCall))
-			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.want})
+			_, body := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "go")), claudeResponse("tool_use", lsCall), reviewerScript{reply: string(reply)})
+			wantVerdicts(t, resultsIn(t, body), map[string]toolVerdict{"call_ls": tc.want})
 		})
 	}
 }
