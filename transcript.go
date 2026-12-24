@@ -10,8 +10,6 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-var contextKeys = []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "git_state"}
-
 // Claude Code opens the summary it writes at a compaction with this.
 const compactionOpening = "This session is being continued from a previous conversation"
 
@@ -56,7 +54,7 @@ func renderContext(raw json.RawMessage) string {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
 	selected := map[string]any{}
-	for _, key := range contextKeys {
+	for _, key := range []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "git_state"} {
 		if value, ok := fields[key]; ok {
 			selected[key] = value
 		}
@@ -200,6 +198,14 @@ func contentBlocks(content json.RawMessage) []contentBlock {
 	var blocks []contentBlock
 	_ = json.Unmarshal(content, &blocks)
 	return blocks
+}
+
+func contentText(content json.RawMessage) string {
+	var b strings.Builder
+	for _, block := range contentBlocks(content) {
+		b.WriteString(block.Text)
+	}
+	return b.String()
 }
 
 // line renders one transcript entry. An entry that spells the closing tag must not end the transcript early.

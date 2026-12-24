@@ -61,35 +61,32 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
+	var out pluginapi.StreamChunkInterceptResponse
 	if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
 		if req.SourceFormat == "claude" {
 			if r := newReview(req.OriginalRequest, req.RequestHeaders); r != nil {
 				streams.Store(req.RequestID, &streamState{review: r, uses: map[int]*toolUse{}, arguments: map[int][]byte{}})
 			}
 		}
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
+		return okEnvelope(out)
 	}
 	value, ok := streams.Load(req.RequestID)
 	if !ok {
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
+		return okEnvelope(out)
 	}
 	state := value.(*streamState)
 	// Each Claude stream chunk from CPA is whole SSE events; only a data line can change.
 	lines := bytes.SplitAfter(req.Body, []byte("\n"))
-	changed := false
 	for i, line := range lines {
 		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
 			data = bytes.TrimSpace(data)
 			if stamped, ok := state.observe(data, req.HostCallbackID); ok {
 				lines[i] = bytes.Replace(line, data, stamped, 1)
-				changed = true
+				out.Body = bytes.Join(lines, nil)
 			}
 		}
 	}
-	if !changed {
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
-	}
-	return okEnvelope(pluginapi.StreamChunkInterceptResponse{Body: bytes.Join(lines, nil)})
+	return okEnvelope(out)
 }
 
 // observe tracks one event and returns it with the verdicts when it is the message's final message_delta.

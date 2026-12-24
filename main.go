@@ -71,7 +71,6 @@ import (
 )
 
 const (
-	pluginName = "auto-mode-review"
 	// Per call. CPA sets no time limit on a model call.
 	defaultReviewerTimeout = 60 * time.Second
 	// Per stage, the pre-screen and the full review.
@@ -99,11 +98,7 @@ type pluginConfig struct {
 type registration struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	Metadata      pluginapi.Metadata `json:"metadata"`
-	Capabilities  struct {
-		ResponseInterceptor    bool `json:"response_interceptor"`
-		StreamChunkInterceptor bool `json:"response_stream_interceptor"`
-		RequestLifecyclePlugin bool `json:"request_lifecycle_plugin"`
-	} `json:"capabilities"`
+	Capabilities  map[string]bool    `json:"capabilities"`
 }
 
 type claudeMessage struct {
@@ -223,10 +218,10 @@ func configure(raw []byte) error {
 }
 
 func pluginRegistration() registration {
-	r := registration{
+	return registration{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
-			Name:             pluginName,
+			Name:             "auto-mode-review",
 			Version:          "0.3.0",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
@@ -238,27 +233,8 @@ func pluginRegistration() registration {
 				{Name: "full_review_effort", Type: pluginapi.ConfigFieldTypeString, Default: defaultFullReviewEffort, Description: "Reasoning effort for the full review."},
 			},
 		},
+		Capabilities: map[string]bool{"response_interceptor": true, "response_stream_interceptor": true, "request_lifecycle_plugin": true},
 	}
-	r.Capabilities.ResponseInterceptor = true
-	r.Capabilities.StreamChunkInterceptor = true
-	r.Capabilities.RequestLifecyclePlugin = true
-	return r
-}
-
-func contentText(content json.RawMessage) string {
-	var text string
-	if json.Unmarshal(content, &text) == nil {
-		return text
-	}
-	var parts []struct {
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal(content, &parts)
-	var b strings.Builder
-	for _, part := range parts {
-		b.WriteString(part.Text)
-	}
-	return b.String()
 }
 
 func present(raw json.RawMessage) bool {
@@ -309,7 +285,7 @@ var callHost = func(method string, payload any) (json.RawMessage, error) {
 // CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
 func logWarning(callbackID, message, model string, err error, reply []byte) {
 	fields := map[string]any{"model": model}
-	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
+	if hostErr, ok := errors.AsType[*pluginabi.Error](err); ok {
 		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
 	}
 	if err != nil {
