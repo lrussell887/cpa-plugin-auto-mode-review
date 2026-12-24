@@ -71,10 +71,9 @@ import (
 )
 
 const (
-	// Per call. CPA sets no time limit on a model call.
-	defaultReviewerTimeout = 60 * time.Second
-	// Per stage, the pre-screen and the full review.
 	defaultReviewerMaxTries = 5
+	// CPA sets no time limit on a model call.
+	defaultReviewerTimeout = 60 * time.Second
 	// Reasoning counts against this, so it leaves room for a reasoning model.
 	reviewerMaxTokens = 10240
 	// The pre-screen is a quick first pass, and the full review reasons before it answers.

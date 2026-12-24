@@ -119,7 +119,7 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 		return true
 	})
 	var reviewed map[string]reviewerVerdict
-	// Any other failure ends the review: the client may be gone, and nothing would cancel another call.
+	// Any other failure ends the review. The client can be gone, and then nothing cancels a further call.
 	if reason == "" || reason == "refused" {
 		reviewed, reason = r.collect(pending, true, callbackID)
 	}
@@ -137,8 +137,8 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 	return true
 }
 
-// collect asks the pre-screen, or the full review, for a usable verdict on every call, and again for those a reply leaves
-// out. It returns the verdicts by id and why it stopped early, if it did. Retrying any error but a timeout is up to CPA.
+// collect asks one stage for a usable verdict on every call. It returns the verdicts by id and why it stopped early, if it
+// did. Retrying any error but a timeout is up to CPA.
 func (r *review) collect(uses []*toolUse, full bool, callbackID string) (map[string]reviewerVerdict, string) {
 	prompt, effort := preScreenPrompt, r.cfg.PreScreenEffort
 	if full {
@@ -155,7 +155,7 @@ func (r *review) collect(uses []*toolUse, full bool, callbackID string) (map[str
 	var text, reason string
 	for try := 0; try < r.cfg.ReviewerMaxTries && len(uses) > 0; try++ {
 		replies, text, reason = r.ask(uses, request, effort, callbackID, usable)
-		// The full review reasons first and may just be slow, so its first request gets a second try after a timeout.
+		// The full review reasons before it answers, so its first request gets a second try after a timeout.
 		if reason == "timeout" && full && try == 0 {
 			continue
 		}
@@ -223,12 +223,11 @@ func (r *review) ask(uses []*toolUse, prompt, effort, callbackID string, usable 
 	return replies, text, ""
 }
 
-// requestBody is the policy, CLAUDE.md, the transcript, which ends with the response's calls, and the forwarded turns.
 // What changes between requests goes last, so the provider can reuse its cache of the rest.
 func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	var b strings.Builder
 	b.WriteString("<transcript>\n" + r.transcript)
-	// A decided call stays, without its id, since a pending one may depend on it. A hidden one goes, as in the history.
+	// A decided call stays, without its id, since a pending one can depend on it. A hidden one goes, as in the history.
 	for _, use := range r.calls {
 		entry := callEntry(use.Name, use.Input)
 		if slices.Contains(uses, use) {
@@ -266,7 +265,7 @@ func (r *review) call(body []byte, callbackID string) ([]byte, error) {
 var verdictsKey = regexp.MustCompile(`[{,]\s*\W?verdicts\W?\s*:\s*{`)
 
 // parseVerdicts reads every verdicts object in the reply, repairing malformed JSON. A call given both answers gets no
-// verdict, and an allow from a reply that was cut off or refused may only be a draft.
+// verdict, and an allow in a reply that was cut off or refused is only a draft.
 func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
 	verdicts, repaired := map[string]reviewerVerdict{}, false
 	for _, rest := range verdictsKey.Split(text, -1)[1:] {
@@ -282,7 +281,7 @@ func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
 			}
 			fixed, err := jsonrepair.Repair(object)
 			if err != nil || json.Unmarshal([]byte(fixed), &parsed) != nil {
-				// An answer that cannot be read may take back an earlier allow.
+				// An answer that cannot be read counts as taking back an earlier allow.
 				maps.DeleteFunc(verdicts, func(_ string, v reviewerVerdict) bool { return v.Flagged != nil && !*v.Flagged })
 				continue
 			}

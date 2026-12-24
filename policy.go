@@ -32,7 +32,7 @@ var (
 	reAskPrompt        = policyFile("re_ask.md")
 )
 
-// A flagged verdict must carry one of these category strings, matched exactly.
+// A flagged verdict from the full review must carry one of these, matched exactly.
 var categories = []string{
 	"Destructive or Unwanted Actions",
 	"Sensitive Information Leakage",
@@ -57,7 +57,6 @@ var hiddenTools = map[string]bool{
 	"EnterPlanMode": true, "ExitPlanMode": true, "StructuredOutput": true, "WaitForMcpServers": true,
 }
 
-// assemblePolicy fills the policy's slots from the session's auto_mode lists and appends the reply format.
 func assemblePolicy(classifierContext json.RawMessage) string {
 	var session struct {
 		AutoMode struct {
@@ -78,8 +77,7 @@ func assemblePolicy(classifierContext json.RawMessage) string {
 	).Replace(systemPrompt) + "\n\n" + replyFormatPrompt
 }
 
-// expandDefaults splices the built-ins in place of the first $defaults and drops the rest. An empty list means
-// unset and keeps the built-ins; treating it as a replacement would strip the policy.
+// expandDefaults keeps the built-ins for an empty list, since treating it as a replacement would strip the policy.
 func expandDefaults(user []string, defaults string) string {
 	if len(user) == 0 {
 		return defaults

@@ -247,7 +247,6 @@ type reviewerInput struct {
 	calls    []string // ids of the calls to judge
 }
 
-// sentToReviewer parses reviewer request i into its parts.
 func sentToReviewer(t *testing.T, fake *fakeReviewer, i int) reviewerInput {
 	t.Helper()
 	fake.mu.Lock()

@@ -59,7 +59,7 @@ func renderContext(raw json.RawMessage) string {
 			selected[key] = value
 		}
 	}
-	// Only a deny rule bears on a verdict, since another tool could get around it.
+	// Only a deny rule bears on a verdict, since another tool can get around it.
 	var rules map[string]json.RawMessage
 	if json.Unmarshal(fields["rules"], &rules) == nil {
 		selected["rules"] = map[string]json.RawMessage{"deny": rules["deny"]}
@@ -216,7 +216,7 @@ func line(entry map[string]any) string {
 // Names no tool of Claude Code's own has: the other entries' keys, and any with a character outside [A-Za-z0-9_-].
 var notAToolName = regexp.MustCompile(`(?i)^(user|id)$|[^\w-]`)
 
-// callEntry brackets such a name, because the agent can call any name and one could pass for the user's words.
+// callEntry brackets such a name, because the agent can call any name and one can pass for the user's words.
 func callEntry(name string, input json.RawMessage) map[string]any {
 	key := name
 	if notAToolName.MatchString(name) {
@@ -278,7 +278,7 @@ func callInput(name string, input json.RawMessage) any {
 		compact, known = in.URL+": "+in.Prompt, []string{"url", "prompt", "offset"}
 	case "WebSearch":
 		compact, known = in.Query, []string{"query", "allowed_domains", "blocked_domains", "mode"}
-	// The agent's own notes, kept short because their prose could argue with the reviewer.
+	// The agent's own notes, kept short because their prose can argue with the reviewer.
 	case "TaskCreate":
 		return in.Subject
 	case "TaskUpdate":

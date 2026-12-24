@@ -75,7 +75,7 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 		return okEnvelope(out)
 	}
 	state := value.(*streamState)
-	// Each Claude stream chunk from CPA is whole SSE events; only a data line can change.
+	// Each Claude stream chunk from CPA holds whole SSE events, and only a data line changes.
 	lines := bytes.SplitAfter(req.Body, []byte("\n"))
 	for i, line := range lines {
 		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
