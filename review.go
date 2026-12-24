@@ -106,7 +106,7 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 // judge adds a verdict for every pending call. It returns false when CPA cannot route the reviewer model.
 func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callbackID string) bool {
 	// The pre-screen can only allow, never block.
-	screened, reason := r.collect(pending, preScreenPrompt, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
+	screened, reason := r.collect(pending, preScreenPrompt, r.cfg.PreScreenEffort, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
 	if reason == "unsupported" {
 		return false
 	}
@@ -121,7 +121,7 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 	var reviewed map[string]reviewerVerdict
 	// Any other failure ends the review: the client may be gone, and nothing would cancel another call.
 	if reason == "" || reason == "refused" {
-		reviewed, reason = r.collect(pending, fullReviewPrompt, callbackID, func(v reviewerVerdict) bool {
+		reviewed, reason = r.collect(pending, fullReviewPrompt, r.cfg.FullReviewEffort, callbackID, func(v reviewerVerdict) bool {
 			return v.Flagged != nil && (!*v.Flagged || slices.Contains(categories, v.Category))
 		})
 	}
@@ -141,14 +141,14 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 
 // collect asks for a usable verdict on every call, and again for those a reply leaves out. It returns the verdicts by id
 // and why it stopped early, if it did. Retrying any error but a timeout is up to CPA.
-func (r *review) collect(uses []*toolUse, prompt, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string) {
+func (r *review) collect(uses []*toolUse, prompt, effort, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string) {
 	verdicts := map[string]reviewerVerdict{}
 	uses = slices.Clone(uses)
 	request := prompt
 	var replies map[string]reviewerVerdict
 	var text, reason string
 	for try := 0; try < r.cfg.ReviewerMaxTries && len(uses) > 0; try++ {
-		replies, text, reason = r.ask(uses, request, callbackID, usable)
+		replies, text, reason = r.ask(uses, request, effort, callbackID, usable)
 		// The full review reasons first and may just be slow, so its first request gets a second try after a timeout.
 		if reason == "timeout" && prompt == fullReviewPrompt && try == 0 {
 			continue
@@ -181,12 +181,12 @@ func bare(text string) bool {
 }
 
 // ask makes one reviewer call and returns its verdicts by id and its text, or the reason there are none.
-func (r *review) ask(uses []*toolUse, prompt, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string, string) {
+func (r *review) ask(uses []*toolUse, prompt, effort, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string, string) {
 	type outcome struct {
 		body []byte
 		err  error
 	}
-	body := r.requestBody(uses, prompt)
+	body := r.requestBody(uses, prompt, effort)
 	// host.model has no cancel; buffered so a call that outlives its timeout can finish on its own.
 	done := make(chan outcome, 1)
 	go func() {
@@ -219,7 +219,7 @@ func (r *review) ask(uses []*toolUse, prompt, callbackID string, usable func(rev
 
 // requestBody is the policy, CLAUDE.md, the transcript, which ends with the response's calls, and the forwarded turns.
 // What changes between requests goes last, so the provider can reuse its cache of the rest.
-func (r *review) requestBody(uses []*toolUse, prompt string) []byte {
+func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	var b strings.Builder
 	b.WriteString("<transcript>\n" + r.transcript)
 	// A decided call stays, without its id, since a pending one may depend on it. A hidden one goes, as in the history.
@@ -233,11 +233,15 @@ func (r *review) requestBody(uses []*toolUse, prompt string) []byte {
 		b.WriteString(line(entry))
 	}
 	b.WriteString("</transcript>\n" + r.forwarded + "\nSession context: " + r.context + "\n\n" + prompt)
-	return []byte(encode(map[string]any{
+	request := map[string]any{
 		"model":      r.cfg.ClassifierModel,
 		"messages":   append(slices.Clone(r.messages), map[string]string{"role": "user", "content": b.String()}),
 		"max_tokens": reviewerMaxTokens,
-	}))
+	}
+	if effort != "" {
+		request["reasoning_effort"] = effort
+	}
+	return []byte(encode(request))
 }
 
 func (r *review) call(body []byte, callbackID string) ([]byte, error) {

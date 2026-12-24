@@ -78,6 +78,9 @@ const (
 	defaultReviewerMaxTries = 5
 	// Reasoning counts against this, so it leaves room for a reasoning model.
 	reviewerMaxTokens = 10240
+	// The pre-screen is a quick first pass, and the full review reasons before it answers.
+	defaultPreScreenEffort  = "none"
+	defaultFullReviewEffort = "high"
 )
 
 var (
@@ -89,6 +92,8 @@ type pluginConfig struct {
 	ClassifierModel  string        `yaml:"classifier_model"`
 	ReviewerTimeout  time.Duration `yaml:"reviewer_timeout"`
 	ReviewerMaxTries int           `yaml:"reviewer_max_tries"`
+	PreScreenEffort  string        `yaml:"pre_screen_effort"`
+	FullReviewEffort string        `yaml:"full_review_effort"`
 }
 
 type registration struct {
@@ -201,7 +206,8 @@ func configure(raw []byte) error {
 	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
 		return errUnmarshal
 	}
-	cfg := &pluginConfig{}
+	// Set before decoding, so an effort set to "" stays empty.
+	cfg := &pluginConfig{PreScreenEffort: defaultPreScreenEffort, FullReviewEffort: defaultFullReviewEffort}
 	if errUnmarshal := yaml.Unmarshal(req.ConfigYAML, cfg); errUnmarshal != nil {
 		return errUnmarshal
 	}
@@ -228,6 +234,8 @@ func pluginRegistration() registration {
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
 				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call."},
 				{Name: "reviewer_max_tries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxTries, Description: "Maximum tries for each stage of a review."},
+				{Name: "pre_screen_effort", Type: pluginapi.ConfigFieldTypeString, Default: defaultPreScreenEffort, Description: "Reasoning effort for the pre-screen."},
+				{Name: "full_review_effort", Type: pluginapi.ConfigFieldTypeString, Default: defaultFullReviewEffort, Description: "Reasoning effort for the full review."},
 			},
 		},
 	}

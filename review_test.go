@@ -175,6 +175,33 @@ func TestReviewerMaxTries(t *testing.T) {
 	}
 }
 
+func TestEachStageSendsItsEffort(t *testing.T) {
+	cases := []struct {
+		name     string
+		settings map[string]any
+		want     []any // reasoning_effort of each request, two per stage, nil when it has none
+	}{
+		{"defaults", withReviewer, []any{"none", "none", "high", "high"}},
+		{"as set", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "low", "full_review_effort": "max"}, []any{"low", "low", "max", "max"}},
+		{"empty leaves it out", map[string]any{"classifier_model": "reviewer", "pre_screen_effort": "", "full_review_effort": ""}, []any{nil, nil, nil, nil}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scripts := []reviewerScript{answer(t, "Hm."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, "Well."), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)}
+			fake, _ := interceptSequence(t, tc.settings, scripts, nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
+			var got []any
+			for _, request := range fake.requests {
+				var body map[string]any
+				decode(t, request.Body, &body)
+				got = append(got, body["reasoning_effort"])
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("reasoning_effort = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestARepeatedRequestQuotesTheUnusableReply(t *testing.T) {
 	fake, _ := interceptSequence(t, withReviewer, []reviewerScript{answer(t, "Hm."), answer(t, `{"verdicts":{"call_ls":{"flagged":true}}}`), answer(t, "Well."), answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`)},
 		nil, reviewRequest(t, textTurn("user", "list")), claudeResponse("tool_use", lsCall))
