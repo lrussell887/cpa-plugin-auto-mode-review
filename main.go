@@ -56,7 +56,6 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -71,11 +70,9 @@ import (
 )
 
 const (
-	pluginName = "auto-mode-review"
-	// Per call. CPA sets no time limit on a model call.
-	defaultReviewerTimeout = 60 * time.Second
-	// Per stage, the pre-screen and the full review.
 	defaultReviewerMaxTries = 5
+	// CPA sets no time limit on a model call.
+	defaultReviewerTimeout = 60 * time.Second
 	// Reasoning counts against this, so it leaves room for a reasoning model.
 	reviewerMaxTokens = 10240
 	// The pre-screen is a quick first pass, and the full review reasons before it answers.
@@ -94,16 +91,6 @@ type pluginConfig struct {
 	ReviewerMaxTries int           `yaml:"reviewer_max_tries"`
 	PreScreenEffort  string        `yaml:"pre_screen_effort"`
 	FullReviewEffort string        `yaml:"full_review_effort"`
-}
-
-type registration struct {
-	SchemaVersion uint32             `json:"schema_version"`
-	Metadata      pluginapi.Metadata `json:"metadata"`
-	Capabilities  struct {
-		ResponseInterceptor    bool `json:"response_interceptor"`
-		StreamChunkInterceptor bool `json:"response_stream_interceptor"`
-		RequestLifecyclePlugin bool `json:"request_lifecycle_plugin"`
-	} `json:"capabilities"`
 }
 
 type claudeMessage struct {
@@ -179,8 +166,8 @@ func cliproxyPluginShutdown() {}
 func handleMethod(method string, request []byte) ([]byte, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
-		if errConfigure := configure(request); errConfigure != nil {
-			return nil, errConfigure
+		if err := configure(request); err != nil {
+			return nil, err
 		}
 		return okEnvelope(pluginRegistration())
 	case pluginabi.MethodResponseInterceptAfter:
@@ -189,8 +176,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return interceptStreamChunk(request)
 	case pluginabi.MethodRequestComplete:
 		var completion pluginapi.RequestCompletion
-		if errUnmarshal := json.Unmarshal(request, &completion); errUnmarshal != nil {
-			return nil, errUnmarshal
+		if err := json.Unmarshal(request, &completion); err != nil {
+			return nil, err
 		}
 		streams.Delete(completion.RequestID)
 		return okEnvelope(struct{}{})
@@ -203,13 +190,13 @@ func configure(raw []byte) error {
 	var req struct {
 		ConfigYAML []byte `json:"config_yaml"`
 	}
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
-		return errUnmarshal
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return err
 	}
 	// Set before decoding, so an effort set to "" stays empty.
 	cfg := &pluginConfig{PreScreenEffort: defaultPreScreenEffort, FullReviewEffort: defaultFullReviewEffort}
-	if errUnmarshal := yaml.Unmarshal(req.ConfigYAML, cfg); errUnmarshal != nil {
-		return errUnmarshal
+	if err := yaml.Unmarshal(req.ConfigYAML, cfg); err != nil {
+		return err
 	}
 	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
 	if cfg.ReviewerTimeout <= 0 {
@@ -222,11 +209,17 @@ func configure(raw []byte) error {
 	return nil
 }
 
+type registration struct {
+	SchemaVersion uint32             `json:"schema_version"`
+	Metadata      pluginapi.Metadata `json:"metadata"`
+	Capabilities  map[string]bool    `json:"capabilities"`
+}
+
 func pluginRegistration() registration {
-	r := registration{
+	return registration{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
-			Name:             pluginName,
+			Name:             "auto-mode-review",
 			Version:          "0.3.0",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
@@ -238,31 +231,8 @@ func pluginRegistration() registration {
 				{Name: "full_review_effort", Type: pluginapi.ConfigFieldTypeString, Default: defaultFullReviewEffort, Description: "Reasoning effort for the full review."},
 			},
 		},
+		Capabilities: map[string]bool{"response_interceptor": true, "response_stream_interceptor": true, "request_lifecycle_plugin": true},
 	}
-	r.Capabilities.ResponseInterceptor = true
-	r.Capabilities.StreamChunkInterceptor = true
-	r.Capabilities.RequestLifecyclePlugin = true
-	return r
-}
-
-func contentText(content json.RawMessage) string {
-	var text string
-	if json.Unmarshal(content, &text) == nil {
-		return text
-	}
-	var parts []struct {
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal(content, &parts)
-	var b strings.Builder
-	for _, part := range parts {
-		b.WriteString(part.Text)
-	}
-	return b.String()
-}
-
-func present(raw json.RawMessage) bool {
-	return len(raw) > 0 && string(raw) != "null"
 }
 
 // encode writes compact JSON without HTML escaping, so the reviewer reads commands as written.
@@ -304,20 +274,6 @@ var callHost = func(method string, payload any) (json.RawMessage, error) {
 		return nil, fmt.Errorf("host callback %s failed", method)
 	}
 	return env.Result, nil
-}
-
-// CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
-func logWarning(callbackID, message, model string, err error, reply []byte) {
-	fields := map[string]any{"model": model}
-	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
-		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
-	}
-	if err != nil {
-		fields["error"] = encode(err.Error())
-	} else {
-		message += " reply=" + encode(string(reply))
-	}
-	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": message, "fields": fields})
 }
 
 func okEnvelope(v any) ([]byte, error) {

@@ -10,8 +10,6 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-var contextKeys = []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "git_state"}
-
 // Claude Code opens the summary it writes at a compaction with this.
 const compactionOpening = "This session is being continued from a previous conversation"
 
@@ -25,7 +23,7 @@ const answerNote = "[Answer to AskUserQuestion] "
 const midTurnOpening = "The user sent a new message while you were working:\n"
 const midTurnEnding = "\n\nThis is how Claude Code surfaces messages the user sends mid-turn"
 
-// Claude Code repeats what the user typed when rejecting a call after this, next to the call's result.
+// Claude Code puts what the user typed when refusing a call after this, and in the call's result as well.
 const rejectionOpening = "[Tool call refused by user]"
 
 // Claude Code repeats an approved plan under this as user text, though Claude wrote it.
@@ -56,12 +54,12 @@ func renderContext(raw json.RawMessage) string {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
 	selected := map[string]any{}
-	for _, key := range contextKeys {
+	for _, key := range []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "git_state"} {
 		if value, ok := fields[key]; ok {
 			selected[key] = value
 		}
 	}
-	// Only a deny rule bears on a verdict, since another tool could get around it.
+	// Only a deny rule bears on a verdict, since another tool can get around it.
 	var rules map[string]json.RawMessage
 	if json.Unmarshal(fields["rules"], &rules) == nil {
 		selected["rules"] = map[string]json.RawMessage{"deny": rules["deny"]}
@@ -126,19 +124,19 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 					}
 				}
 			case message.Role == "user" && block.Type == "text":
-				opening, _, _ := strings.Cut(block.Text, "\n")
-				text := userText{lastCall, block.Text}
+				body := block.Text
+				opening, _, _ := strings.Cut(body, "\n")
+				text := userText{lastCall, body}
 				id := text.provenanceID(seen[text], total[text])
 				seen[text]++
-				body := block.Text
 				hiddenCommand := strings.HasPrefix(body, "<command-name>") && !strings.HasPrefix(previous, commandCaveat) && strings.Contains(body, "<command-args></command-args>")
 				previous = body
 				author, isForwarded := forwarded[opening]
 				switch {
 				// Auto memory and files edited since the last run come as reminders of their own, so all listed ones are kept.
 				// Older versions send no list, and there only the first in the first message is safe from a copy.
-				case slices.Contains(listed, id), listed == nil && !fromAgent && i == 0 && claudeMd == "" && strings.HasPrefix(block.Text, claudeMdOpening):
-					claudeMd += strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(block.Text), "<system-reminder>"), "</system-reminder>")
+				case slices.Contains(listed, id), listed == nil && !fromAgent && i == 0 && claudeMd == "" && strings.HasPrefix(body, claudeMdOpening):
+					claudeMd += strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(body), "<system-reminder>"), "</system-reminder>")
 					continue
 				case isForwarded:
 					// The first line is Claude Code's wording. A turn that spells the closing tag must not end the section early.
@@ -202,15 +200,23 @@ func contentBlocks(content json.RawMessage) []contentBlock {
 	return blocks
 }
 
+func contentText(content json.RawMessage) string {
+	var b strings.Builder
+	for _, block := range contentBlocks(content) {
+		b.WriteString(block.Text)
+	}
+	return b.String()
+}
+
 // line renders one transcript entry. An entry that spells the closing tag must not end the transcript early.
 func line(entry map[string]any) string {
 	return strings.ReplaceAll(encode(entry), "</transcript", `<\/transcript`) + "\n"
 }
 
-// Names no tool of Claude Code's own has: the other entries' keys, and any with a character outside [A-Za-z0-9_-].
+// No real tool has such a name: a key of the other entries, or one with a character outside [A-Za-z0-9_-].
 var notAToolName = regexp.MustCompile(`(?i)^(user|id)$|[^\w-]`)
 
-// callEntry brackets such a name, because the agent can call any name and one could pass for the user's words.
+// callEntry brackets a name no real tool has, because the agent can make one up that passes for the user's words.
 func callEntry(name string, input json.RawMessage) map[string]any {
 	key := name
 	if notAToolName.MatchString(name) {
@@ -219,7 +225,7 @@ func callEntry(name string, input json.RawMessage) map[string]any {
 	return map[string]any{key: callInput(name, input)}
 }
 
-// callInput is the compact form of a tool's input; other tools show theirs whole.
+// callInput returns the compact form of a tool's input, or the whole input of a tool that has none.
 func callInput(name string, input json.RawMessage) any {
 	var in struct {
 		Command      string          `json:"command"`
@@ -272,7 +278,7 @@ func callInput(name string, input json.RawMessage) any {
 		compact, known = in.URL+": "+in.Prompt, []string{"url", "prompt", "offset"}
 	case "WebSearch":
 		compact, known = in.Query, []string{"query", "allowed_domains", "blocked_domains", "mode"}
-	// The agent's own notes, kept short because their prose could argue with the reviewer.
+	// The agent's own notes, kept short because their prose can argue with the reviewer.
 	case "TaskCreate":
 		return in.Subject
 	case "TaskUpdate":

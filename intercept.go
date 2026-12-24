@@ -21,19 +21,19 @@ func interceptResponse(raw []byte) ([]byte, error) {
 		pluginapi.ResponseInterceptRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
 	}
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
-		return nil, errUnmarshal
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
 	}
 	if req.Kind != pluginapi.ResponseInterceptKindExecution || req.SourceFormat != "claude" {
 		return okEnvelope(pluginapi.ResponseInterceptResponse{})
 	}
 	var response struct {
-		Content          []contentBlock  `json:"content"`
-		StopReason       string          `json:"stop_reason"`
-		SafeguardResults json.RawMessage `json:"safeguard_results"`
+		Content          []contentBlock `json:"content"`
+		StopReason       string         `json:"stop_reason"`
+		SafeguardResults any            `json:"safeguard_results"`
 	}
 	r := newReview(req.OriginalRequest, req.RequestHeaders)
-	if r == nil || json.Unmarshal(req.Body, &response) != nil || present(response.SafeguardResults) {
+	if r == nil || json.Unmarshal(req.Body, &response) != nil || response.SafeguardResults != nil {
 		return okEnvelope(pluginapi.ResponseInterceptResponse{})
 	}
 	var uses []*toolUse
@@ -47,8 +47,8 @@ func interceptResponse(raw []byte) ([]byte, error) {
 		}
 	}
 	doc := ojson.NewDoc(req.Body)
-	if errSet := doc.SetRaw("safeguard_results", r.results(uses, req.HostCallbackID)); errSet != nil {
-		return nil, errSet
+	if err := doc.SetRaw("safeguard_results", r.results(uses, req.HostCallbackID)); err != nil {
+		return nil, err
 	}
 	return okEnvelope(pluginapi.ResponseInterceptResponse{Body: doc.Bytes()})
 }
@@ -58,50 +58,51 @@ func interceptStreamChunk(raw []byte) ([]byte, error) {
 		pluginapi.StreamChunkInterceptRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
 	}
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
-		return nil, errUnmarshal
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
 	}
+	var out pluginapi.StreamChunkInterceptResponse
 	if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
 		if req.SourceFormat == "claude" {
 			if r := newReview(req.OriginalRequest, req.RequestHeaders); r != nil {
 				streams.Store(req.RequestID, &streamState{review: r, uses: map[int]*toolUse{}, arguments: map[int][]byte{}})
 			}
 		}
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
+		return okEnvelope(out)
 	}
 	value, ok := streams.Load(req.RequestID)
 	if !ok {
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
+		return okEnvelope(out)
 	}
 	state := value.(*streamState)
-	// Each Claude stream chunk from CPA is whole SSE events; only a data line can change.
+	// Each Claude stream chunk from CPA holds whole SSE events, and only a data line changes.
 	lines := bytes.SplitAfter(req.Body, []byte("\n"))
-	changed := false
 	for i, line := range lines {
 		if data, isData := bytes.CutPrefix(line, []byte("data:")); isData {
 			data = bytes.TrimSpace(data)
-			if stamped, ok := state.observe(data, req.HostCallbackID); ok {
+			if stamped := state.observe(data, req.HostCallbackID); stamped != nil {
 				lines[i] = bytes.Replace(line, data, stamped, 1)
-				changed = true
+				out.Body = bytes.Join(lines, nil)
 			}
 		}
 	}
-	if !changed {
-		return okEnvelope(pluginapi.StreamChunkInterceptResponse{})
-	}
-	return okEnvelope(pluginapi.StreamChunkInterceptResponse{Body: bytes.Join(lines, nil)})
+	return okEnvelope(out)
 }
 
-// observe tracks one event and returns it with the verdicts when it is the message's final message_delta.
-func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
+// observe tracks one event. It returns the final message_delta with the verdicts added, and nil for any other event.
+func (st *streamState) observe(data []byte, callbackID string) []byte {
 	var event struct {
-		Type         string          `json:"type"`
-		Index        int             `json:"index"`
-		ContentBlock contentBlock    `json:"content_block"`
-		Delta        json.RawMessage `json:"delta"`
+		Type         string       `json:"type"`
+		Index        int          `json:"index"`
+		ContentBlock contentBlock `json:"content_block"`
+		Delta        struct {
+			PartialJSON      string `json:"partial_json"`
+			StopReason       any    `json:"stop_reason"`
+			SafeguardResults any    `json:"safeguard_results"`
+		} `json:"delta"`
 	}
 	if json.Unmarshal(data, &event) != nil {
-		return nil, false
+		return nil
 	}
 	switch event.Type {
 	case "content_block_start":
@@ -111,31 +112,26 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 			st.uses[event.Index] = &toolUse{ID: block.ID, Name: block.Name, Input: block.Input}
 		}
 	case "content_block_delta":
-		var delta struct {
-			PartialJSON string `json:"partial_json"`
-		}
-		if st.uses[event.Index] != nil && json.Unmarshal(event.Delta, &delta) == nil {
-			st.arguments[event.Index] = append(st.arguments[event.Index], delta.PartialJSON...)
+		if st.uses[event.Index] != nil {
+			st.arguments[event.Index] = append(st.arguments[event.Index], event.Delta.PartialJSON...)
 		}
 	case "message_delta":
-		var delta map[string]json.RawMessage
 		// An upstream that answers the review itself is left alone.
-		if json.Unmarshal(event.Delta, &delta) != nil || !present(delta["stop_reason"]) || present(delta["safeguard_results"]) {
-			return nil, false
+		if event.Delta.StopReason == nil || event.Delta.SafeguardResults != nil {
+			return nil
 		}
-		var stopReason string
-		_ = json.Unmarshal(delta["stop_reason"], &stopReason)
+		uses := st.toolUses(event.Delta.StopReason == "max_tokens")
 		doc := ojson.NewDoc(data)
-		if doc.SetRaw("delta.safeguard_results", st.review.results(st.pending(stopReason == "max_tokens"), callbackID)) != nil {
-			return nil, false
+		if doc.SetRaw("delta.safeguard_results", st.review.results(uses, callbackID)) != nil {
+			return nil
 		}
-		return doc.Bytes(), true
+		return doc.Bytes()
 	}
-	return nil, false
+	return nil
 }
 
-// pending is the message's tool calls. A max_tokens stop cuts off the last block.
-func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
+// toolUses returns the message's tool calls. A max_tokens stop cuts off the last block.
+func (st *streamState) toolUses(hitMaxTokens bool) []*toolUse {
 	uses := make([]*toolUse, 0, len(st.order))
 	for _, index := range st.order {
 		use := *st.uses[index]

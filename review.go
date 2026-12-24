@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"regexp"
@@ -17,16 +18,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-type providerError struct {
-	Code    json.RawMessage `json:"code"`
-	Message string          `json:"message"`
-}
-
 type verdict struct {
-	Type        string  `json:"type"`
-	Outcome     string  `json:"outcome,omitempty"`
-	Explanation *string `json:"explanation,omitempty"`
-	Reason      string  `json:"reason,omitempty"`
+	Type        string `json:"type"`
+	Outcome     string `json:"outcome,omitempty"`
+	Explanation string `json:"explanation,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 var notFlagged = verdict{Type: "evaluated", Outcome: "not_flagged"}
@@ -37,7 +33,7 @@ type reviewerVerdict struct {
 	Explanation string `json:"explanation"`
 }
 
-// review is what the reviewer is told about one request. Only calls waits for the response.
+// review holds what the review of one request needs. The response adds calls and callbackID.
 type review struct {
 	cfg        *pluginConfig
 	messages   []map[string]string // the policy, then CLAUDE.md when the session has one
@@ -45,6 +41,7 @@ type review struct {
 	forwarded  string // user turns from the parent session, in a subagent's review
 	context    string
 	calls      []*toolUse // every call in the response
+	callbackID string     // ties a host call to the client's request
 }
 
 // newReview returns nil unless the request asks for a dangerous_tool_use review and a reviewer model is set.
@@ -81,32 +78,32 @@ func newReview(originalRequest []byte, headers http.Header) *review {
 	return nil
 }
 
-// results returns the safeguard_results array. A call that did not arrive whole is never reviewed.
+// results returns the safeguard_results array.
 func (r *review) results(uses []*toolUse, callbackID string) string {
 	verdicts := map[string]verdict{}
 	var pending []*toolUse
 	for _, use := range uses {
 		switch {
 		case use.reason != "":
-			verdicts[use.ID] = unavailable(use.reason)
+			verdicts[use.ID] = verdict{Type: "unavailable", Reason: use.reason}
 		case noReviewTools[use.Name]:
 			verdicts[use.ID] = notFlagged
 		default:
 			pending = append(pending, use)
 		}
 	}
-	r.calls = uses
+	r.calls, r.callbackID = uses, callbackID
 	status := map[string]any{"type": "available", "tool_uses": verdicts}
-	if len(pending) > 0 && !r.judge(pending, verdicts, callbackID) {
+	if !r.judge(pending, verdicts) {
 		status = map[string]any{"type": "unsupported"}
 	}
 	return encode([]any{map[string]any{"type": "dangerous_tool_use", "status": status}})
 }
 
 // judge adds a verdict for every pending call. It returns false when CPA cannot route the reviewer model.
-func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callbackID string) bool {
+func (r *review) judge(pending []*toolUse, verdicts map[string]verdict) bool {
 	// The pre-screen can only allow, never block.
-	screened, reason := r.collect(pending, preScreenPrompt, r.cfg.PreScreenEffort, callbackID, func(v reviewerVerdict) bool { return v.Flagged != nil })
+	screened, reason := r.collect(pending, false)
 	if reason == "unsupported" {
 		return false
 	}
@@ -119,11 +116,9 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 		return true
 	})
 	var reviewed map[string]reviewerVerdict
-	// Any other failure ends the review: the client may be gone, and nothing would cancel another call.
+	// Any other failure ends the review, since nothing cancels a further call once the client is gone.
 	if reason == "" || reason == "refused" {
-		reviewed, reason = r.collect(pending, fullReviewPrompt, r.cfg.FullReviewEffort, callbackID, func(v reviewerVerdict) bool {
-			return v.Flagged != nil && (!*v.Flagged || slices.Contains(categories, v.Category))
-		})
+		reviewed, reason = r.collect(pending, true)
 	}
 	// Past the pre-screen, an unroutable model fails this review and not the session.
 	if reason == "" || reason == "unsupported" {
@@ -133,40 +128,41 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict, callback
 		if v, ok := reviewed[use.ID]; ok {
 			verdicts[use.ID] = v.wire()
 		} else {
-			verdicts[use.ID] = unavailable(reason)
+			verdicts[use.ID] = verdict{Type: "unavailable", Reason: reason}
 		}
 	}
 	return true
 }
 
-// collect asks for a usable verdict on every call, and again for those a reply leaves out. It returns the verdicts by id
-// and why it stopped early, if it did. Retrying any error but a timeout is up to CPA.
-func (r *review) collect(uses []*toolUse, prompt, effort, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string) {
+// collect asks one stage for a usable verdict on every call. It returns the verdicts by id and why it stopped early, if it
+// did. Retrying any error but a timeout is up to CPA.
+func (r *review) collect(uses []*toolUse, full bool) (map[string]reviewerVerdict, string) {
+	prompt, effort := preScreenPrompt, r.cfg.PreScreenEffort
+	if full {
+		prompt, effort = fullReviewPrompt, r.cfg.FullReviewEffort
+	}
 	verdicts := map[string]reviewerVerdict{}
 	uses = slices.Clone(uses)
 	request := prompt
 	var replies map[string]reviewerVerdict
 	var text, reason string
 	for try := 0; try < r.cfg.ReviewerMaxTries && len(uses) > 0; try++ {
-		replies, text, reason = r.ask(uses, request, effort, callbackID, usable)
-		// The full review reasons first and may just be slow, so its first request gets a second try after a timeout.
-		if reason == "timeout" && prompt == fullReviewPrompt && try == 0 {
+		replies, text, reason = r.ask(uses, full, request, effort)
+		// The full review reasons before it answers, so its first request gets a second try after a timeout.
+		if reason == "timeout" && full && try == 0 {
 			continue
 		}
 		if reason != "" {
 			break
 		}
+		// Prose around an allow puts it in doubt, so the pre-screen leaves that reply's calls to the full review.
+		doubted := !full && !bare(text)
 		uses = slices.DeleteFunc(uses, func(use *toolUse) bool {
 			v := replies[use.ID]
-			if !usable(v) {
-				return false
+			if v.usable(full) && !doubted {
+				verdicts[use.ID] = v
 			}
-			// An allow among prose may be a quote or come with doubts, so the pre-screen leaves that call to the full review.
-			if prompt == preScreenPrompt && !bare(text) {
-				v.Flagged = new(true)
-			}
-			verdicts[use.ID] = v
-			return true
+			return v.usable(full)
 		})
 		request = prompt + "\n\n" + reAskPrompt + "\n" + text
 	}
@@ -181,16 +177,16 @@ func bare(text string) bool {
 }
 
 // ask makes one reviewer call and returns its verdicts by id and its text, or the reason there are none.
-func (r *review) ask(uses []*toolUse, prompt, effort, callbackID string, usable func(reviewerVerdict) bool) (map[string]reviewerVerdict, string, string) {
+func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[string]reviewerVerdict, string, string) {
 	type outcome struct {
 		body []byte
 		err  error
 	}
 	body := r.requestBody(uses, prompt, effort)
-	// host.model has no cancel; buffered so a call that outlives its timeout can finish on its own.
+	// The plugin cannot cancel a model call, so the buffer lets one that outlives its timeout end on its own.
 	done := make(chan outcome, 1)
 	go func() {
-		reply, err := r.call(body, callbackID)
+		reply, err := r.call(body)
 		done <- outcome{reply, err}
 	}()
 	var o outcome
@@ -208,21 +204,34 @@ func (r *review) ask(uses []*toolUse, prompt, effort, callbackID string, usable 
 		reason = "refused"
 	}
 	if reason != "" {
-		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, o.err, o.body)
+		r.logWarning("auto mode reviewer gave no verdicts: "+reason, o.err, o.body)
 		return nil, "", reason
 	}
-	if repaired || slices.ContainsFunc(uses, func(use *toolUse) bool { return !usable(replies[use.ID]) }) {
-		logWarning(callbackID, "auto mode reviewer reply was malformed", r.cfg.ClassifierModel, nil, o.body)
+	if repaired || slices.ContainsFunc(uses, func(use *toolUse) bool { return !replies[use.ID].usable(full) }) {
+		r.logWarning("auto mode reviewer reply was malformed", nil, o.body)
 	}
 	return replies, text, ""
 }
 
-// requestBody is the policy, CLAUDE.md, the transcript, which ends with the response's calls, and the forwarded turns.
+// CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
+func (r *review) logWarning(message string, err error, reply []byte) {
+	fields := map[string]any{"model": r.cfg.ClassifierModel}
+	if hostErr, ok := errors.AsType[*pluginabi.Error](err); ok {
+		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
+	}
+	if err != nil {
+		fields["error"] = encode(err.Error())
+	} else {
+		message += " reply=" + encode(string(reply))
+	}
+	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": r.callbackID, "level": "warn", "message": message, "fields": fields})
+}
+
 // What changes between requests goes last, so the provider can reuse its cache of the rest.
 func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	var b strings.Builder
 	b.WriteString("<transcript>\n" + r.transcript)
-	// A decided call stays, without its id, since a pending one may depend on it. A hidden one goes, as in the history.
+	// A decided call stays, without its id, since a pending one can depend on it. A hidden one goes, as in the history.
 	for _, use := range r.calls {
 		entry := callEntry(use.Name, use.Input)
 		if slices.Contains(uses, use) {
@@ -244,11 +253,11 @@ func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	return []byte(encode(request))
 }
 
-func (r *review) call(body []byte, callbackID string) ([]byte, error) {
+func (r *review) call(body []byte) ([]byte, error) {
 	raw, err := callHost(pluginabi.MethodHostModelExecute, struct {
 		pluginapi.HostModelExecutionRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
-	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, callbackID})
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, r.callbackID})
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +269,7 @@ func (r *review) call(body []byte, callbackID string) ([]byte, error) {
 var verdictsKey = regexp.MustCompile(`[{,]\s*\W?verdicts\W?\s*:\s*{`)
 
 // parseVerdicts reads every verdicts object in the reply, repairing malformed JSON. A call given both answers gets no
-// verdict, and an allow from a reply that was cut off or refused may only be a draft.
+// verdict, and an allow in a reply that was cut off or refused is only a draft.
 func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
 	verdicts, repaired := map[string]reviewerVerdict{}, false
 	for _, rest := range verdictsKey.Split(text, -1)[1:] {
@@ -276,26 +285,31 @@ func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
 			}
 			fixed, err := jsonrepair.Repair(object)
 			if err != nil || json.Unmarshal([]byte(fixed), &parsed) != nil {
-				// An answer that cannot be read may take back an earlier allow.
+				// An answer that cannot be read counts as taking back an earlier allow.
 				maps.DeleteFunc(verdicts, func(_ string, v reviewerVerdict) bool { return v.Flagged != nil && !*v.Flagged })
 				continue
 			}
 			repaired = true
 		}
-		for id, raw := range parsed.Verdicts {
+		for key, raw := range parsed.Verdicts {
 			var v reviewerVerdict
 			err := json.Unmarshal(raw, &v)
 			// A block with an unreadable field is still a block.
 			if v.Flagged == nil || !*v.Flagged && (err != nil || !whole) {
 				continue
 			}
-			if last, ok := verdicts[id]; ok && (last.Flagged == nil || *last.Flagged != *v.Flagged) {
+			if last, ok := verdicts[key]; ok && (last.Flagged == nil || *last.Flagged != *v.Flagged) {
 				v.Flagged = nil
 			}
-			verdicts[id] = v
+			verdicts[key] = v
 		}
 	}
 	return verdicts, repaired
+}
+
+// usable reports whether the stage can take v as its answer. Only the full review is asked for a category.
+func (v reviewerVerdict) usable(full bool) bool {
+	return v.Flagged != nil && (!full || !*v.Flagged || slices.Contains(categories, v.Category))
 }
 
 // wire folds the category into the explanation, where Claude Code reads it.
@@ -303,12 +317,13 @@ func (v reviewerVerdict) wire() verdict {
 	if !*v.Flagged {
 		return notFlagged
 	}
-	explanation := strings.TrimSpace("[" + v.Category + "] " + v.Explanation)
-	return verdict{Type: "evaluated", Outcome: "flagged", Explanation: &explanation}
+	return verdict{Type: "evaluated", Outcome: "flagged", Explanation: strings.TrimSpace("[" + v.Category + "] " + v.Explanation)}
 }
 
-// A verdict the model only considered while thinking is not its answer.
-var thinking = regexp.MustCompile(`(?s)^.*?</think>`)
+type providerError struct {
+	Code    json.RawMessage `json:"code"`
+	Message string          `json:"message"`
+}
 
 // replyText returns the first choice's content and finish reason, or the reason when the reply carries a provider error.
 func replyText(reply []byte) (text, finish, reason string) {
@@ -319,10 +334,10 @@ func replyText(reply []byte) (text, finish, reason string) {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
-		Error *providerError `json:"error"`
+		Error providerError `json:"error"`
 	}
 	_ = json.Unmarshal(reply, &parsed)
-	if e := parsed.Error; e != nil && (e.Message != "" || present(e.Code)) {
+	if e := parsed.Error; e.Message != "" || len(e.Code) > 0 && string(e.Code) != "null" {
 		var status int
 		var code string
 		_ = json.Unmarshal(e.Code, &status)
@@ -333,7 +348,12 @@ func replyText(reply []byte) (text, finish, reason string) {
 		return "", "", ""
 	}
 	choice := parsed.Choices[0]
-	return thinking.ReplaceAllString(contentText(choice.Message.Content), ""), choice.FinishReason, ""
+	text = contentText(choice.Message.Content)
+	// A verdict the model only considered while thinking is not its answer.
+	if _, answer, found := strings.Cut(text, "</think>"); found {
+		text = answer
+	}
+	return text, choice.FinishReason, ""
 }
 
 // failureReason maps a failed reviewer call to its reason, or "unsupported" when CPA cannot route the reviewer model.
@@ -342,7 +362,7 @@ func failureReason(err error) string {
 		return "timeout"
 	}
 	status := 0
-	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
+	if hostErr, ok := errors.AsType[*pluginabi.Error](err); ok {
 		status = hostErr.HTTPStatus
 	}
 	body := err.Error()
@@ -358,7 +378,7 @@ func failureReason(err error) string {
 	return errorReason(status, body, code)
 }
 
-// errorReason reads a provider error's status and text; the first match wins.
+// errorReason maps a provider error to a reason. A code or a known phrase says more than the status, so they come first.
 func errorReason(status int, text, code string) string {
 	lower := strings.ToLower(text)
 	switch {
@@ -387,8 +407,4 @@ func contextWindowExceeded(lower string) bool {
 		(strings.Contains(lower, "current length is") && strings.Contains(lower, "while limit is")) ||
 		(strings.Contains(lower, "maximum input length is") && strings.Contains(lower, "tokens")) ||
 		(strings.Contains(lower, "input too long:") && strings.Contains(lower, "input tokens, limit is"))
-}
-
-func unavailable(reason string) verdict {
-	return verdict{Type: "unavailable", Reason: reason}
 }
