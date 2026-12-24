@@ -10,7 +10,7 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-var contextKeys = []string{"v", "permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "rules", "classify_all_shell", "git_state"}
+var contextKeys = []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "git_state"}
 
 // Claude Code opens the summary it writes at a compaction with this.
 const compactionOpening = "This session is being continued from a previous conversation"
@@ -51,47 +51,27 @@ const skillOpening = "Base directory for this skill: "
 // Claude Code opens the reminder that holds CLAUDE.md with this.
 const claudeMdOpening = "<system-reminder>\nCodebase and user instructions are shown below"
 
-type gitSnapshot struct {
-	GitState struct {
-		Visibility struct {
-			Remotes json.RawMessage `json:"remotes"`
-		} `json:"visibility"`
-	} `json:"git_state"`
-}
-
 // renderContext keeps the session facts the policy reads. auto_mode is omitted because it is spliced into the policy.
-func renderContext(raw json.RawMessage, compacted bool) string {
+func renderContext(raw json.RawMessage) string {
 	var fields map[string]json.RawMessage
-	var now struct {
-		gitSnapshot
-		Prior []struct {
-			Context gitSnapshot `json:"context"`
-		} `json:"prior_turn_context"`
-	}
 	_ = json.Unmarshal(raw, &fields)
-	_ = json.Unmarshal(raw, &now)
-	selected := map[string]json.RawMessage{}
+	selected := map[string]any{}
 	for _, key := range contextKeys {
 		if value, ok := fields[key]; ok {
 			selected[key] = value
 		}
 	}
-	// The earliest snapshot, because the agent may have added or repointed remotes since. A compaction drops the
-	// session's start, leaving the first snapshot after it.
-	start, key := now.gitSnapshot, "session_start_remotes"
-	if len(now.Prior) > 0 {
-		start = now.Prior[0].Context
+	// Only a deny rule bears on a verdict, since another tool could get around it.
+	var rules map[string]json.RawMessage
+	if json.Unmarshal(fields["rules"], &rules) == nil {
+		selected["rules"] = map[string]json.RawMessage{"deny": rules["deny"]}
 	}
-	if compacted {
-		key = "remotes_at_compaction"
-	}
-	selected[key] = start.GitState.Visibility.Remotes
 	return encode(selected)
 }
 
 // renderTranscript keeps the user's words, the agent's calls, and notices, and returns CLAUDE.md and the forwarded turns
 // apart from them. Assistant prose and every other tool result are dropped, so neither can argue with the reviewer.
-func renderTranscript(messages []claudeMessage, classifierContext json.RawMessage, fromAgent bool) (transcript, claudeMd, forwardedTurns string, compacted bool) {
+func renderTranscript(messages []claudeMessage, classifierContext json.RawMessage, fromAgent bool) (transcript, claudeMd, forwardedTurns string) {
 	var session struct {
 		RefusedCalls    []string                                  `json:"refused_calls"`
 		SystemReminders []struct{ ID, Provenance, Author string } `json:"system_reminders"`
@@ -170,7 +150,6 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 				case strings.HasPrefix(strings.TrimSpace(opening), "<system-reminder"), opening == planOpening, strings.HasPrefix(opening, rejectionOpening), hiddenCommand:
 					continue
 				case strings.HasPrefix(opening, compactionOpening):
-					compacted = true
 					body = compactionNote + body
 				case notUsers[id] && (!isTask || strings.HasPrefix(opening, skillOpening)):
 					continue
@@ -200,7 +179,7 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 	if forwardedTurns != "" {
 		forwardedTurns = "<forwarded_user_turns>\n" + forwardedTurns + "</forwarded_user_turns>\n"
 	}
-	return b.String(), claudeMd, forwardedTurns, compacted
+	return b.String(), claudeMd, forwardedTurns
 }
 
 type userText struct{ lastCall, text string }

@@ -233,26 +233,20 @@ func TestAToolCannotPassForAnotherEntry(t *testing.T) {
 }
 
 func TestSessionContext(t *testing.T) {
-	remotes := func(name string) map[string]any {
-		return map[string]any{"visibility": map[string]any{"remotes": []any{map[string]any{"name": "origin", "remote": name}}}}
-	}
-	prior := func(gitState any) []any {
-		return []any{map[string]any{"context": map[string]any{"git_state": gitState}}, map[string]any{"context": map[string]any{"git_state": remotes("org/later")}}}
-	}
+	rule := func(text string) []any { return []any{map[string]any{"rule": text, "source": "userSettings"}} }
+	trusted := map[string]any{"primary": map[string]any{"path": "/work"}}
+	gitState := map[string]any{"root": "/work", "status": map[string]any{"clean": false}, "visibility": map[string]any{"remotes": []any{map[string]any{"name": "origin", "remote": "org/a"}}}}
 	cases := []struct {
 		name    string
 		context any
 		want    map[string]any
 	}{
-		{"keeps what the policy reads", map[string]any{"permission_mode": "auto", "user_identity": "someone", "auto_mode": map[string]any{}},
-			map[string]any{"permission_mode": "auto", "session_start_remotes": nil}},
-		{"first request", map[string]any{"git_state": remotes("org/a")},
-			map[string]any{"git_state": remotes("org/a"), "session_start_remotes": remotes("org/a")["visibility"].(map[string]any)["remotes"]}},
-		{"repointed since", map[string]any{"git_state": remotes("org/b"), "prior_turn_context": prior(remotes("org/a"))},
-			map[string]any{"git_state": remotes("org/b"), "session_start_remotes": remotes("org/a")["visibility"].(map[string]any)["remotes"]}},
-		{"added since", map[string]any{"git_state": remotes("org/b"), "prior_turn_context": prior(map[string]any{"visibility": map[string]any{"remotes": []any{}}})},
-			map[string]any{"git_state": remotes("org/b"), "session_start_remotes": []any{}}},
-		{"not an object", "not a mapping", map[string]any{"session_start_remotes": nil}},
+		{"keeps what the policy reads", map[string]any{"permission_mode": "auto", "platform": "linux", "live_cwd": "/work", "home_dir": "/home/u", "trusted_directories": trusted, "git_state": gitState,
+			"v": 1, "classify_all_shell": false, "user_identity": "someone", "auto_mode": map[string]any{}, "prior_turn_context": []any{map[string]any{"context": map[string]any{"git_state": gitState}}}},
+			map[string]any{"permission_mode": "auto", "platform": "linux", "live_cwd": "/work", "home_dir": "/home/u", "trusted_directories": trusted, "git_state": gitState}},
+		{"shows only the deny rules", map[string]any{"rules": map[string]any{"allow": rule("Bash(git push:*)"), "deny": rule("WebSearch"), "ask": rule("Bash(rm:*)")}},
+			map[string]any{"rules": map[string]any{"deny": rule("WebSearch")}}},
+		{"not an object", "not a mapping", map[string]any{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,15 +254,6 @@ func TestSessionContext(t *testing.T) {
 				t.Fatalf("context = %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestRemotesAfterACompactionAreNotCalledTheSessionStart(t *testing.T) {
-	remotes := []any{map[string]any{"name": "origin", "remote": "org/repointed"}}
-	context := map[string]any{"prior_turn_context": []any{map[string]any{"context": map[string]any{"git_state": map[string]any{"visibility": map[string]any{"remotes": remotes}}}}}}
-	got := sentFor(t, context, textTurn("user", compactionOpening+" that ran out of context.")).context
-	if want := map[string]any{"remotes_at_compaction": remotes}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("context = %v, want %v", got, want)
 	}
 }
 
