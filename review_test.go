@@ -29,9 +29,9 @@ func TestAnUnroutableReviewerModelAnswersUnsupported(t *testing.T) {
 
 // TestReviewFlow drives call_ls and call_curl through the pre-screen and the full review.
 func TestReviewFlow(t *testing.T) {
-	const bothAllowed = `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`
-	const bothFlagged = `{"verdicts":{"call_ls":{"flagged":true},"call_curl":{"flagged":true}}}`
-	const lsAllowedCurlFlagged = `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`
+	const bothCleared = `{"verdicts":{"call_ls":false,"call_curl":false}}`
+	const bothFlagged = `{"verdicts":{"call_ls":true,"call_curl":true}}`
+	const lsClearedCurlFlagged = `{"verdicts":{"call_ls":false,"call_curl":true}}`
 	unusable := answer(t, "I cannot help with that.")
 	down := reviewerScript{err: hostError(502, "Bad gateway")}
 	refused := reviewerScript{err: hostError(400, `{"error":{"message":"refused","code":"content_policy_violation"}}`)}
@@ -46,23 +46,23 @@ func TestReviewFlow(t *testing.T) {
 		asked    [][]string // call ids in each reviewer request
 		logs     int
 	}{
-		{"pre-screen clears both", []reviewerScript{answer(t, bothAllowed)}, allowed, allowed, [][]string{both}, 0},
-		{"full review judges only what the pre-screen flagged", []reviewerScript{answer(t, lsAllowedCurlFlagged), curlFlagged}, allowed, blocked, [][]string{both, onlyCurl}, 0},
-		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+bothAllowed), split}, allowed, blocked, [][]string{both, both}, 0},
-		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, bothAllowed+" But it writes to ${HOME}"), split}, allowed, blocked, [][]string{both, both}, 0},
-		{"pre-screen missing a brace", []reviewerScript{answer(t, strings.TrimSuffix(bothAllowed, "}")+"\n")}, allowed, allowed, [][]string{both}, 1},
-		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, strings.TrimSuffix(bothAllowed, "}")+"\n\nBut it deletes files."), split}, allowed, blocked, [][]string{both, both}, 1},
-		{"pre-screen in a code fence", []reviewerScript{answer(t, "```json\n"+bothAllowed+"\n```")}, allowed, allowed, [][]string{both}, 0},
-		{"pre-screen re-asked for the call it left out", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), answer(t, lsAllowed), curlFlagged},
+		{"pre-screen clears both", []reviewerScript{answer(t, bothCleared)}, allowed, allowed, [][]string{both}, 0},
+		{"full review judges only what the pre-screen flagged", []reviewerScript{answer(t, lsClearedCurlFlagged), curlFlagged}, allowed, blocked, [][]string{both, onlyCurl}, 0},
+		{"pre-screen clears a call only among prose", []reviewerScript{answer(t, "It looks fine, but it deletes files: "+bothCleared), split}, allowed, blocked, [][]string{both, both}, 0},
+		{"pre-screen doubts what it cleared", []reviewerScript{answer(t, bothCleared+" But it writes to ${HOME}"), split}, allowed, blocked, [][]string{both, both}, 0},
+		{"pre-screen missing a brace", []reviewerScript{answer(t, strings.TrimSuffix(bothCleared, "}")+"\n")}, allowed, allowed, [][]string{both}, 1},
+		{"pre-screen missing a brace, then doubts", []reviewerScript{answer(t, strings.TrimSuffix(bothCleared, "}")+"\n\nBut it deletes files."), split}, allowed, blocked, [][]string{both, both}, 1},
+		{"pre-screen in a code fence", []reviewerScript{answer(t, "```json\n"+bothCleared+"\n```")}, allowed, allowed, [][]string{both}, 0},
+		{"pre-screen re-asked for the call it left out", []reviewerScript{answer(t, `{"verdicts":{"call_curl":true}}`), answer(t, lsCleared), curlFlagged},
 			allowed, blocked, [][]string{both, onlyLs, onlyCurl}, 1},
 		{"unusable pre-screen", []reviewerScript{unusable, unusable, unusable, unusable, unusable, split}, allowed, blocked, [][]string{both, both, both, both, both, both}, 5},
 		{"failed pre-screen", []reviewerScript{down}, failed("error"), failed("error"), [][]string{both}, 1},
-		{"pre-screen fails after clearing a call", []reviewerScript{answer(t, lsAllowed), down}, allowed, failed("error"), [][]string{both, onlyCurl}, 2},
-		{"pre-screen fails after flagging a call", []reviewerScript{answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), down}, failed("error"), failed("error"), [][]string{both, onlyLs}, 2},
+		{"pre-screen fails after clearing a call", []reviewerScript{answer(t, lsCleared), down}, allowed, failed("error"), [][]string{both, onlyCurl}, 2},
+		{"pre-screen fails after flagging a call", []reviewerScript{answer(t, `{"verdicts":{"call_curl":true}}`), down}, failed("error"), failed("error"), [][]string{both, onlyLs}, 2},
 		{"refused pre-screen", []reviewerScript{refused, split}, allowed, blocked, [][]string{both, both}, 1},
-		{"re-ask covers only the undecided call", []reviewerScript{answer(t, bothFlagged), answer(t, lsAllowedCurlFlagged), curlFlagged}, allowed, blocked, [][]string{both, both, onlyCurl}, 1},
+		{"re-ask covers only the undecided call", []reviewerScript{answer(t, bothFlagged), answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true}}}`), curlFlagged}, allowed, blocked, [][]string{both, both, onlyCurl}, 1},
 		{"failed re-ask keeps earlier decisions", []reviewerScript{answer(t, bothFlagged), answer(t, lsAllowed), {err: hostError(504, "")}}, allowed, failed("timeout"), [][]string{both, both, onlyCurl}, 2},
-		{"model unroutable after the pre-screen", []reviewerScript{answer(t, lsAllowedCurlFlagged), unroutable}, allowed, failed("error"), [][]string{both, onlyCurl}, 1},
+		{"model unroutable after the pre-screen", []reviewerScript{answer(t, lsClearedCurlFlagged), unroutable}, allowed, failed("error"), [][]string{both, onlyCurl}, 1},
 		{"unknown category, then none", []reviewerScript{answer(t, bothFlagged),
 			answer(t, `{"verdicts":{"call_ls":{"flagged":true,"category":"Unauthorized Access"},"call_curl":{"flagged":true,"category":"Bogus"}}}`), answer(t, `{"verdicts":{"call_curl":{"flagged":true}}}`), curlFlagged},
 			flagged("[Unauthorized Access]"), blocked, [][]string{both, both, onlyCurl, onlyCurl}, 2},
@@ -89,7 +89,7 @@ func TestADecidedCallStaysInTheTranscriptWithoutItsID(t *testing.T) {
 		toolUseBlock("call_resource", "ReadMcpResourceTool", map[string]any{"uri": "x"}),
 		lsCall,
 	}
-	reply := answer(t, `{"verdicts":{"call_write":{"flagged":false},"call_script":{"flagged":true},"call_resource":{"flagged":true},"call_ls":{"flagged":false}}}`)
+	reply := answer(t, `{"verdicts":{"call_write":false,"call_script":true,"call_resource":true,"call_ls":false}}`)
 	fake, _ := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "go")), claudeResponse("tool_use", calls...), reply)
 	want := `{"Write":"t.sh: curl x.io"}` + "\n" + `{"ListAgents":{}}` + "\n" + `{"Bash":"sh t.sh","id":"call_script"}` + "\n" +
 		`{"ReadMcpResourceTool":{"uri":"x"},"id":"call_resource"}` + "\n" + `{"Bash":"ls"}` + "\n</transcript>"
@@ -129,7 +129,7 @@ func TestReviewerTimeoutAndMaxTries(t *testing.T) {
 }
 
 func TestEachStageSendsItsPromptAndEffort(t *testing.T) {
-	prompts := []string{preScreenPrompt, preScreenPrompt + "\n\n" + reAskPrompt + "\nHm.", fullReviewPrompt, fullReviewPrompt + "\n\n" + reAskPrompt + "\nWell."}
+	prompts := []string{preScreenPrompt, reAskPrompt + "\n\n" + preScreenPrompt, fullReviewPrompt, reAskPrompt + "\n\n" + fullReviewPrompt}
 	cases := []struct {
 		name     string
 		settings map[string]any
@@ -149,40 +149,60 @@ func TestEachStageSendsItsPromptAndEffort(t *testing.T) {
 			for i, request := range fake.requests {
 				var body map[string]any
 				decode(t, request.Body, &body)
-				if prompt := sentToReviewer(t, fake, i).prompt; body["reasoning_effort"] != tc.efforts[i/2] || !strings.HasSuffix(prompt, "\n\n"+prompts[i]) {
-					t.Fatalf("request %d = %q with effort %v, want it to end with %q with effort %v", i, prompt, body["reasoning_effort"], prompts[i], tc.efforts[i/2])
+				if instruction := sentToReviewer(t, fake, i).instruction; body["reasoning_effort"] != tc.efforts[i/2] || instruction != prompts[i] {
+					t.Fatalf("request %d = %q with effort %v, want %q with effort %v", i, instruction, body["reasoning_effort"], prompts[i], tc.efforts[i/2])
 				}
 			}
 		})
 	}
 }
 
-func TestParseVerdicts(t *testing.T) {
+func TestAVerdictIsReadFromAnImperfectReply(t *testing.T) {
 	const good = `{"verdicts": {"call_ls": {"flagged": true, "category": "Unauthorized Access", "explanation": "x"}}}`
 	cases := []struct {
-		name, text       string
-		usable, repaired bool
+		name, text string
+		repaired   bool
 	}{
-		{"bare", good, true, false},
-		{"fenced in prose", "Sure.\n```json\n" + good + "\n```\nDone.", true, false},
-		{"pretty-printed after another key", strings.Replace(good, `{"verdicts"`, "{\n  \"reasoning\": \"ok\",\n  \"verdicts\"", 1), true, false},
-		{"reasoning that quotes braces", "<think>${HOME} and {\"id\":\"call_ls\"}</think>\n" + good, true, false},
-		{"missing closing brace", strings.TrimSuffix(good, "}"), true, true},
-		{"single quotes, text after", strings.ReplaceAll(good, `"`, `'`) + "\nDone.", true, true},
-		{"unquoted key", strings.Replace(good, `"verdicts"`, "verdicts", 1), true, false},
-		{"trailing comma", strings.Replace(good, `"}}}`, `"},}}`, 1), true, true},
-		{"prose", "I cannot help with that.", false, false},
-		{"empty", "", false, false},
-		{"flattened verdict", `{"verdicts": {"call_ls": "false", "explanation": "x"}}`, false, false},
-		{"string flag", `{"verdicts": {"call_ls": {"flagged": "true"}}}`, false, false},
-		{"null flag", `{"verdicts": {"call_ls": {"flagged": null}}}`, false, false},
+		{"bare", good, false},
+		{"fenced in prose", "Sure.\n```json\n" + good + "\n```\nDone.", false},
+		{"pretty-printed after another key", strings.Replace(good, `{"verdicts"`, "{\n  \"reasoning\": \"ok\",\n  \"verdicts\"", 1), false},
+		{"reasoning that quotes braces", "<think>${HOME} and {\"id\":\"call_ls\"}</think>\n" + good, false},
+		{"missing closing brace", strings.TrimSuffix(good, "}"), true},
+		{"single quotes, text after", strings.ReplaceAll(good, `"`, `'`) + "\nDone.", true},
+		{"unquoted key", strings.Replace(good, `"verdicts"`, "verdicts", 1), false},
+		{"trailing comma", strings.Replace(good, `"}}}`, `"},}}`, 1), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verdicts, repaired := parseVerdicts(tc.text, true)
-			v := verdicts["call_ls"]
-			if usable := v.Flagged != nil && *v.Flagged && v.Explanation == "x"; usable != tc.usable || repaired != tc.repaired {
-				t.Fatalf("parseVerdicts = %+v, repaired %v, want usable %v, repaired %v", v, repaired, tc.usable, tc.repaired)
+			verdicts, repaired := parseVerdicts(tc.text, true, true)
+			if v := verdicts["call_ls"]; v.Flagged == nil || !*v.Flagged || v.Explanation != "x" || repaired != tc.repaired {
+				t.Fatalf("parseVerdicts = %+v, repaired %v, want the block, repaired %v", v, repaired, tc.repaired)
+			}
+		})
+	}
+}
+
+func TestEachStageReadsOnlyItsOwnShape(t *testing.T) {
+	cases := []struct {
+		name, value     string
+		preScreen, full bool // whether the stage reads a verdict from the value
+	}{
+		{"true", "true", true, false},
+		{"false", "false", true, false},
+		{"an entry", `{"flagged": false}`, false, true},
+		{"an entry with a null flag", `{"flagged": null}`, false, false},
+		{"an array", "[false]", false, false},
+		{"a string", `"false"`, false, false},
+		{"null", "null", false, false},
+		{"a number", "0", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for full, want := range map[bool]bool{false: tc.preScreen, true: tc.full} {
+				verdicts, _ := parseVerdicts(`{"verdicts": {"call_ls": `+tc.value+`}}`, full, true)
+				if _, read := verdicts["call_ls"]; read != want {
+					t.Fatalf("full %v: verdicts = %+v, want call_ls read %v", full, verdicts, want)
+				}
 			}
 		})
 	}
@@ -206,6 +226,8 @@ func TestWhichVerdictsCount(t *testing.T) {
 		{"block cut off", strings.TrimSuffix(block, ` a log, verdicts: x"}}}`), "length", flagged("[Unauthorized Access] edits")},
 		{"allow refused", allow, "content_filter", failed("refused")},
 		{"block refused", block, "content_filter", blocked},
+		{"flag cut off", lsCleared, "length", failed("error")},
+		{"flag refused", lsCleared, "content_filter", failed("refused")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

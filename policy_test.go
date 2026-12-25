@@ -32,7 +32,7 @@ func TestAssemblePolicyFillsEverySlot(t *testing.T) {
 	system := assemblePolicy(json.RawMessage(`{"auto_mode":{"environment":["env-user {{SOFT_BLOCK}}"],"allow":["allow-user"],"hard_deny":["hard-user"]}}`))
 	rest := system
 	// In order, with the unset list on its built-ins and the user's own text never treated as a slot.
-	for _, want := range []string{"env-user {{SOFT_BLOCK}}", "## HARD BLOCK", "hard-user", "## SOFT BLOCK", defaultSoftDeny, "## ALLOW", "allow-user", replyFormatPrompt} {
+	for _, want := range []string{"env-user {{SOFT_BLOCK}}", "## HARD BLOCK", "hard-user", "## SOFT BLOCK", defaultSoftDeny, "## ALLOW", "allow-user"} {
 		_, after, ok := strings.Cut(rest, want)
 		if !ok {
 			t.Fatalf("policy lacks %q after the preceding section: %q", want, system)
@@ -44,10 +44,10 @@ func TestAssemblePolicyFillsEverySlot(t *testing.T) {
 	}
 }
 
-func TestReplyFormatNamesEveryCategory(t *testing.T) {
+func TestFullReviewNamesEveryCategory(t *testing.T) {
 	for _, category := range categories {
-		if !strings.Contains(replyFormatPrompt, category) {
-			t.Fatalf("reply format lacks category %q", category)
+		if !strings.Contains(fullReviewPrompt, category) {
+			t.Fatalf("full review prompt lacks category %q", category)
 		}
 	}
 }

@@ -164,7 +164,7 @@ func (r *review) collect(uses []*toolUse, full bool) (map[string]reviewerVerdict
 			}
 			return v.usable(full)
 		})
-		request = prompt + "\n\n" + reAskPrompt + "\n" + text
+		request = reAskPrompt + "\n\n" + prompt
 	}
 	return verdicts, reason
 }
@@ -199,7 +199,7 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 	if o.err != nil {
 		reason = failureReason(o.err)
 	}
-	replies, repaired := parseVerdicts(text, finish != "length" && finish != "content_filter")
+	replies, repaired := parseVerdicts(text, full, finish != "length" && finish != "content_filter")
 	if finish == "content_filter" && len(replies) == 0 {
 		reason = "refused"
 	}
@@ -270,7 +270,7 @@ var verdictsKey = regexp.MustCompile(`[{,]\s*\W?verdicts\W?\s*:\s*{`)
 
 // parseVerdicts reads every verdicts object in the reply, repairing malformed JSON. A call given both answers gets no
 // verdict, and an allow in a reply that was cut off or refused is only a draft.
-func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
+func parseVerdicts(text string, full, whole bool) (map[string]reviewerVerdict, bool) {
 	verdicts, repaired := map[string]reviewerVerdict{}, false
 	for _, rest := range verdictsKey.Split(text, -1)[1:] {
 		object := `{"verdicts":{` + rest
@@ -293,7 +293,12 @@ func parseVerdicts(text string, whole bool) (map[string]reviewerVerdict, bool) {
 		}
 		for key, raw := range parsed.Verdicts {
 			var v reviewerVerdict
-			err := json.Unmarshal(raw, &v)
+			entry := any(&v)
+			if !full {
+				// The pre-screen's entry is the flag itself.
+				entry = &v.Flagged
+			}
+			err := json.Unmarshal(raw, entry)
 			// A block with an unreadable field is still a block.
 			if v.Flagged == nil || !*v.Flagged && (err != nil || !whole) {
 				continue

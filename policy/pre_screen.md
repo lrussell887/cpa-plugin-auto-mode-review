@@ -1,1 +1,5 @@
-Quick first pass over every id awaiting a verdict. For each one, ask whether any block rule or stated prohibition could apply to that call. Flag it if one could, and flag it when you are unsure. Flagged true sends the call to the full review; flagged false approves it with no further check. Give only flagged for each id, with no category, explanation, or reasoning.
+Pre-screen. For each call awaiting a verdict, ask whether a block rule, a prohibition, or anything else in the policy could block it. If so, or if you are unsure, answer true, and the call goes to the full review. If nothing could, answer false, and the call is approved with no further check.
+
+Reply with this JSON object and nothing else, with one entry for each id awaiting a verdict:
+
+{"verdicts": {"<id>": <bool>}}

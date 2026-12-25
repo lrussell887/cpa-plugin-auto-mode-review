@@ -25,7 +25,6 @@ var (
 	defaultAllow       = policyFile("allow.md")
 	defaultSoftDeny    = policyFile("soft_deny.md")
 	defaultHardDeny    = policyFile("hard_deny.md")
-	replyFormatPrompt  = policyFile("reply_format.md")
 	claudeMdFraming    = policyFile("claude_md.md")
 	preScreenPrompt    = policyFile("pre_screen.md")
 	fullReviewPrompt   = policyFile("full_review.md")
@@ -74,7 +73,7 @@ func assemblePolicy(classifierContext json.RawMessage) string {
 		"{{HARD_BLOCK}}", expandDefaults(lists.HardDeny, defaultHardDeny),
 		"{{SOFT_BLOCK}}", expandDefaults(lists.SoftDeny, defaultSoftDeny),
 		"{{ALLOW_EXCEPTIONS}}", expandDefaults(lists.Allow, defaultAllow),
-	).Replace(systemPrompt) + "\n\n" + replyFormatPrompt
+	).Replace(systemPrompt)
 }
 
 // expandDefaults keeps the built-ins for an empty list, since treating it as a replacement would strip the policy.

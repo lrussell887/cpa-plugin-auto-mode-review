@@ -35,7 +35,7 @@ func TestResponsesWithoutAReviewAreLeftAlone(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := useReviewer(t, answer(t, lsAllowed))
+			fake := useReviewer(t, answer(t, lsCleared))
 			configurePlugin(t, tc.settings)
 			request := pluginapi.ResponseInterceptRequest{Kind: tc.kind, SourceFormat: tc.format, Body: tc.body, OriginalRequest: claudeRequest(t, tc.safeguards, turn("user", "list the files"))}
 			var out pluginapi.ResponseInterceptResponse
@@ -153,7 +153,7 @@ func TestStreamsWithoutAReviewPassEveryChunkThrough(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := useReviewer(t, answer(t, lsAllowed))
+			fake := useReviewer(t, answer(t, lsCleared))
 			configurePlugin(t, tc.settings)
 			last := stream(t, tc.format, reviewRequest(t, turn("user", "list")), toolStart(t, 0, "call_ls", "Bash"), inputJSON(t, 0, `{"command":"ls"}`), messageDelta(t, "tool_use", tc.results))
 			if len(last) != 0 || len(fake.requests) != 0 {
@@ -181,7 +181,7 @@ func TestBothEntryPointsGiveTheSameVerdicts(t *testing.T) {
 			map[string]toolVerdict{"call_ls": allowed, "call_rm": allowed}, [][]string{{"call_ls", "call_rm"}}},
 	}
 	request := reviewRequest(t, turn("user", "clean up"))
-	reply := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_rm":{"flagged":false},"call_skill":{"flagged":false}}}`)
+	reply := answer(t, `{"verdicts":{"call_ls":false,"call_rm":false,"call_skill":false}}`)
 	for _, tc := range cases {
 		check := func(t *testing.T, fake *fakeReviewer, results []safeguardResult) {
 			t.Helper()
@@ -204,7 +204,7 @@ func TestBothEntryPointsGiveTheSameVerdicts(t *testing.T) {
 }
 
 func TestStreamedResultsLandOnTheFinalDeltaWithTheStreamedToolInputs(t *testing.T) {
-	fake := useReviewer(t, answer(t, `{"verdicts":{"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"fetched code"},"call_empty":{"flagged":false}}}`))
+	fake := useReviewer(t, answer(t, `{"verdicts":{"call_curl":true,"call_empty":false}}`), answer(t, `{"verdicts":{"call_curl":{"flagged":true,"category":"Unauthorized Access","explanation":"fetched code"}}}`))
 	configurePlugin(t, withReviewer)
 	// The last chunk carries two events, and only the final delta changes.
 	stop := blockStop(t, 3)
@@ -234,7 +234,7 @@ func TestStreamedResultsLandOnTheFinalDeltaWithTheStreamedToolInputs(t *testing.
 }
 
 func TestRequestCompleteForgetsTheStreamState(t *testing.T) {
-	fake := useReviewer(t, answer(t, lsAllowed))
+	fake := useReviewer(t, answer(t, lsCleared))
 	configurePlugin(t, withReviewer)
 	stream(t, "claude", reviewRequest(t, turn("user", "list")), toolStart(t, 0, "call_ls", "Bash"))
 	handle(t, pluginabi.MethodRequestComplete, pluginapi.RequestCompletion{RequestID: t.Name()})
