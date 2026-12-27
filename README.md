@@ -12,7 +12,7 @@ This plugin does the review in the server's place. Claude Code asks for it in th
 
 Install Auto Mode Review from the [plugin store](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store) in CPA's management panel. To install it by hand, unpack the archive for your platform from the [latest release](https://github.com/lrussell887/cpa-plugin-auto-mode-review/releases/latest), or build the library with `make` (requires Go 1.26.10 or newer and a C compiler). Then copy the library into CPA's plugin directory.
 
-Requires Claude Code v2.1.278 or later.
+Requires CPA v8.1.30 or later and Claude Code v2.1.278 or later.
 
 ## Configuration
 
