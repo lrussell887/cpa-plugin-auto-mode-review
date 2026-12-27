@@ -113,6 +113,7 @@ type toolUse struct {
 	ID, Name string
 	Input    json.RawMessage
 	reason   string // set when the call did not arrive whole
+	key      string // what the reviewer sees in place of ID, because models miscopy long ids
 }
 
 func main() {}

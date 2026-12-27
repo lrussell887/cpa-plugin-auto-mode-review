@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,8 +80,12 @@ func newReview(originalRequest []byte, headers http.Header) *review {
 	return nil
 }
 
+// firstKey is random, so a verdict planted in a call cannot name the call and count when the reviewer quotes it.
+var firstKey = func() int { return 1000 + rand.IntN(9000) }
+
 // results returns the safeguard_results array.
 func (r *review) results(uses []*toolUse, callbackID string) string {
+	first := firstKey()
 	verdicts := map[string]verdict{}
 	var pending []*toolUse
 	for _, use := range uses {
@@ -89,6 +95,7 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 		case noReviewTools[use.Name]:
 			verdicts[use.ID] = notFlagged
 		default:
+			use.key = strconv.Itoa(first + len(pending))
 			pending = append(pending, use)
 		}
 	}
@@ -158,7 +165,7 @@ func (r *review) collect(uses []*toolUse, full bool) (map[string]reviewerVerdict
 		// Prose around an allow puts it in doubt, so the pre-screen leaves that reply's calls to the full review.
 		doubted := !full && !bare(text)
 		uses = slices.DeleteFunc(uses, func(use *toolUse) bool {
-			v := replies[use.ID]
+			v := replies[use.key]
 			if v.usable(full) && !doubted {
 				verdicts[use.ID] = v
 			}
@@ -176,7 +183,7 @@ func bare(text string) bool {
 	return err == nil && json.Unmarshal([]byte(fixed), &whole) == nil && len(whole) == 1
 }
 
-// ask makes one reviewer call and returns its verdicts by id and its text, or the reason there are none.
+// ask makes one reviewer call and returns its verdicts by key and its text, or the reason there are none.
 func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[string]reviewerVerdict, string, string) {
 	type outcome struct {
 		body []byte
@@ -207,7 +214,7 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 		r.logWarning("auto mode reviewer gave no verdicts: "+reason, o.err, o.body)
 		return nil, "", reason
 	}
-	if repaired || slices.ContainsFunc(uses, func(use *toolUse) bool { return !replies[use.ID].usable(full) }) {
+	if repaired || slices.ContainsFunc(uses, func(use *toolUse) bool { return !replies[use.key].usable(full) }) {
 		r.logWarning("auto mode reviewer reply was malformed", nil, o.body)
 	}
 	return replies, text, ""
@@ -235,7 +242,7 @@ func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	for _, use := range r.calls {
 		entry := callEntry(use.Name, use.Input)
 		if slices.Contains(uses, use) {
-			entry["id"] = use.ID
+			entry["id"] = use.key
 		} else if hiddenTools[use.Name] {
 			continue
 		}
