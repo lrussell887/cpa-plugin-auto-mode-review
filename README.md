@@ -1,63 +1,105 @@
 # cpa-plugin-auto-mode-review
 
-A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of Claude Code's auto mode.
+A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that provides the server-side classifier for Claude Code's auto mode, so it keeps working with third-party models. A reviewer model of your choice checks tool calls before they run.
 
-Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. When CPA routes Claude Code to other models, nothing answers that request, and Claude Code denies every action that needs a review. This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
+## Background
 
-## Building
+In auto mode, Claude Code asks for your approval far less often, because a classifier checks actions before they run. With Claude models, [Anthropic's servers do this](https://code.claude.com/docs/en/permission-modes#server-side-classifier-review) as part of each request. For other models, Claude Code falls back to a classifier of its own, and [that fallback ends on February 16, 2027](https://code.claude.com/docs/en/auto-mode-classifier-billing#when-the-fallback-ends). After that, you approve those actions by hand or they are denied.
 
-Requires: Go 1.26.10 or newer and a C compiler.
+This plugin does the review in the server's place. Claude Code asks for it in the `safeguards` field of a request. The plugin sends the tool calls to your reviewer model through CPA and returns the verdicts in the response's `safeguard_results`.
 
-```sh
-make
-```
+## Installation
 
-This writes `auto-mode-review.so`, or `auto-mode-review.dylib` on macOS and `auto-mode-review.dll` on Windows.
+Install Auto Mode Review from the [plugin store](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store) in CPA's management panel. To install it by hand, unpack the archive for your platform from the [latest release](https://github.com/lrussell887/cpa-plugin-auto-mode-review/releases/latest), or build the library with `make` (requires Go 1.26.10 or newer and a C compiler). Then copy the library into CPA's plugin directory.
+
+Requires Claude Code v2.1.278 or later.
 
 ## Configuration
 
-Copy the library into CPA's plugin directory and enable it in CPA's `config.yaml`. CPA takes the plugin ID from the file name, so the config key is `auto-mode-review`.
+Turn on plugins in CPA's `config.yaml` and choose a reviewer model. A store install adds the `auto-mode-review` entry for you.
 
 ```yaml
 plugins:
   enabled: true
-  dir: "/path/to/plugins"
   configs:
     auto-mode-review:
       enabled: true
       classifier_model: "deepseek-v4.1-flash"
 ```
 
-| Field                         | Type    | Default | Description                                                                       |
-| ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
-| `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
-| `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
-| `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
-| `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
-| `tool_result_char_limit`      | integer | `500`   | Characters kept from each tool result.                                            |
-| `reviewer_timeout`            | string  | `30s`   | Wall-clock budget for one review, including retries.                              |
-| `reviewer_max_retries`        | integer | `2`     | Extra reviewer attempts. 0 disables retry.                                        |
+| Field                | Type    | Default  | Description                                                                   |
+| -------------------- | ------- | -------- | ----------------------------------------------------------------------------- |
+| `classifier_model`   | string  | `""`     | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off. |
+| `reviewer_timeout`   | string  | `60s`    | Time limit for each reviewer call.                                            |
+| `reviewer_max_tries` | integer | `5`      | Maximum tries for each stage of a review.                                     |
+| `pre_screen_effort`  | string  | `"none"` | Reasoning effort for the pre-screen. `""` sends no effort.                    |
+| `full_review_effort` | string  | `"low"`  | Reasoning effort for the full review. `""` sends no effort.                   |
 
-The reviewer model must be one CPA can route. If it is not, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
+Tool calls wait for their review, so a fast model works best. The plugin has been tested with DeepSeek V4.1 Flash, GLM 5.3 Flash, Hy4.1 Flash, Muse Ember 1.1, and Qwen3.8 Flash.
+
+To check that it works, have the agent run a command in auto mode, then open `/status`. The auto mode server should be `Enabled`.
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. A returned error ends the review without retry.
+Each response with tool calls is reviewed in up to two stages:
 
-The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
+1. **Pre-screen.** A quick check of all the calls together. Calls that nothing in the policy could block are approved.
+2. **Full review.** The remaining calls are judged against the whole policy. A blocked call comes back with the reason and what you can say to allow it.
 
-Claude Code handles each result as follows:
+The pre-screen settles most calls. `Read`, `Grep`, and other local lookups are not reviewed. Blocked calls are listed in `/permissions`.
 
-| Result                                              | Claude Code                                                           |
-| --------------------------------------------------- | --------------------------------------------------------------------- |
-| `not_flagged`                                       | Runs the call.                                                        |
-| `flagged`                                           | Denies the call with the reviewer's explanation, or asks the user.    |
-| `timeout` (no answer within `reviewer_timeout`)     | Denies the call as a transient failure and lets the model retry once. |
-| `error` (any other reviewer failure)                | Same as `timeout`.                                                    |
-| `refused` (a content policy blocked the review)     | Denies the call, citing earlier conversation content.                 |
-| `input_too_long`                                    | Denies the call, compacts the conversation and retries.               |
-| `truncated` (the response ended inside the call)    | Denies the call and lets the model issue it again.                    |
-| `unsupported` (CPA cannot route the reviewer model) | Denies every action that needs a review for the rest of the session.  |
+**What the reviewer sees**
+
+- Your messages, the agent's tool calls, and the `CLAUDE.md` loaded at launch.
+- The state of the repository, the working directories, and your `permissions.deny` rules.
+
+Most of the agent's own text and command output is left out, and neither can approve a call.
+
+**Your instructions**
+
+- Asking for a specific action clears most blocks. A broad request such as "get this working" does not.
+- Telling the agent not to do something holds until you take it back or a compaction drops it. For a lasting ban, use a `permissions.deny` rule.
+- After a block, telling the agent to go ahead usually approves that one call. A hard block cannot be cleared.
+
+**When a review fails**
+
+- If a reply leaves a call without a usable verdict, the reviewer is asked again for that call.
+- If there is still no verdict, Claude Code denies the call and the agent can try again.
+- If CPA cannot route the reviewer model, the session goes on without the plugin's reviews until you fix `classifier_model` and restart Claude Code.
+
+## Policy
+
+The policy is plain Markdown in [`policy/`](policy), built into the library. It has four sections, and each can be extended from Claude Code's `autoMode` settings:
+
+| Section                              | Setting       | Purpose                                                                                                                             |
+| ------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| [Environment](policy/environment.md) | `environment` | Which repositories, domains, and services are trusted, and where production and sensitive data are.                                 |
+| [Hard block](policy/hard_deny.md)    | `hard_deny`   | Always refused, such as sending sensitive data to an outside destination.                                                           |
+| [Soft block](policy/soft_deny.md)    | `soft_deny`   | Refused until you ask for that specific action, such as force-pushing to a shared branch or deleting files that cannot be restored. |
+| [Allow](policy/allow.md)             | `allow`       | Ordinary work that a soft block would otherwise catch, such as installing the dependencies the project lists.                       |
+
+### Adding your own rules
+
+Run `/permissions` in Claude Code and open the Auto mode tab. Each rule is a plain sentence, saved to `~/.claude/settings.json`. You can also edit that file directly:
+
+```json
+{
+  "autoMode": {
+    "environment": ["$defaults", "Internal package registry: packages.corp.example"],
+    "allow": ["$defaults", "Restarting containers on the test server is fine"],
+    "soft_deny": ["$defaults", "Editing the release workflow needs my approval"],
+    "hard_deny": ["$defaults", "Never post to the #announcements channel"]
+  }
+}
+```
+
+`"$defaults"` stands for the plugin's built-in rules. Without it, your entries replace them. See [Configure auto mode](https://code.claude.com/docs/en/auto-mode-config) for the details.
+
+## Disclaimer
+
+This project is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.
+
+The reviewer is a language model and can make mistakes.
 
 ## License
 
