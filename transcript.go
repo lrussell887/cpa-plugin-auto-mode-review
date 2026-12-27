@@ -26,6 +26,9 @@ const midTurnEnding = "\n\nThis is how Claude Code surfaces messages the user se
 // Claude Code puts what the user typed when refusing a call after this, and in the call's result as well.
 const rejectionOpening = "[Tool call refused by user]"
 
+// Claude Code answers a call to a tool that does not exist with this.
+const noSuchTool = "<tool_use_error>Error: No such tool available"
+
 // Claude Code repeats an approved plan under this as user text, though Claude wrote it.
 const planOpening = "[Plan written by Claude and approved by user]"
 
@@ -96,6 +99,8 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 		}
 	}
 	total, seen := map[userText]int{}, map[userText]int{}
+	// A call to a tool that does not exist did nothing, and its name and text can pass for the user's words.
+	madeUp := map[string]bool{}
 	lastCall := ""
 	for _, message := range messages {
 		for _, block := range contentBlocks(message.Content) {
@@ -104,6 +109,8 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 				total[userText{lastCall, block.Text}]++
 			case block.Type == "tool_use":
 				lastCall = block.ID
+			case block.IsError && strings.HasPrefix(contentText(block.Content), noSuchTool):
+				madeUp[block.ToolUseID] = true
 			}
 		}
 	}
@@ -163,7 +170,7 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 				lastCall = block.ID
 				questions[block.ID] = block.Name == "AskUserQuestion"
 				refused := slices.Contains(session.RefusedCalls, block.ID)
-				if hiddenTools[block.Name] && !refused {
+				if (hiddenTools[block.Name] || madeUp[block.ID]) && !refused {
 					continue
 				}
 				entry := callEntry(block.Name, block.Input)
