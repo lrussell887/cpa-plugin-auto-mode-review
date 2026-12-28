@@ -220,6 +220,9 @@ func TestSessionContext(t *testing.T) {
 			map[string]any{"permission_mode": "auto", "platform": "linux", "live_cwd": "/work", "home_dir": "/home/u", "trusted_directories": trusted, "git_state": gitState}},
 		{"shows only the deny rules", map[string]any{"rules": map[string]any{"allow": rule("Bash(git push:*)"), "deny": rule("WebSearch"), "ask": rule("Bash(rm:*)")}},
 			map[string]any{"rules": map[string]any{"deny": rule("WebSearch")}}},
+		{"leaves out the deny rules from --tools and skills", map[string]any{"rules": map[string]any{"deny": append(rule("WebSearch"),
+			map[string]any{"rule": "Write", "source": "toolsNarrowing"}, map[string]any{"rule": "Edit", "source": "command"})}},
+			map[string]any{"rules": map[string]any{"deny": rule("WebSearch")}}},
 		{"not an object", "not a mapping", map[string]any{}},
 	}
 	for _, tc := range cases {

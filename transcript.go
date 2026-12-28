@@ -63,9 +63,13 @@ func renderContext(raw json.RawMessage) string {
 		}
 	}
 	// Only a deny rule bears on a verdict, since another tool can get around it.
-	var rules map[string]json.RawMessage
+	var rules struct{ Deny []map[string]any }
 	if json.Unmarshal(fields["rules"], &rules) == nil {
-		selected["rules"] = map[string]json.RawMessage{"deny": rules["deny"]}
+		// The rules that --tools and skills add are not the user's.
+		deny := slices.DeleteFunc(rules.Deny, func(rule map[string]any) bool {
+			return rule["source"] == "toolsNarrowing" || rule["source"] == "command"
+		})
+		selected["rules"] = map[string]any{"deny": deny}
 	}
 	return encode(selected)
 }
