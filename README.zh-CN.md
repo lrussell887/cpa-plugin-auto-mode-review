@@ -101,7 +101,7 @@ plugins:
 
 ## 免责声明
 
-本项目与 Anthropic 没有关联，也未获得其认可。Claude 和 Claude Code 是 Anthropic 的商标。
+本项目与 Anthropic 没有关联，也未获得其认可。Claude 和 Claude Code 是 Anthropic, PBC 的商标。
 
 审查模型是语言模型，可能会出错。
 

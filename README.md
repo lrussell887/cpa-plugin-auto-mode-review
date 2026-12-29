@@ -101,7 +101,7 @@ Run `/permissions` in Claude Code and open the Auto mode tab. Each rule is a pla
 
 ## Disclaimer
 
-This project is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.
+This project is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic, PBC.
 
 The reviewer is a language model and can make mistakes.
 
