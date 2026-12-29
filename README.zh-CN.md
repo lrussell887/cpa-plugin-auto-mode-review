@@ -10,6 +10,8 @@
 
 本插件代替服务器完成审查。Claude Code 会在请求的 `safeguards` 字段中提出审查请求。插件通过 CPA 将工具调用发送给你的审查模型，并在响应的 `safeguard_results` 中返回判定。
 
+[评测](EVAL.zh-CN.md)将本插件与 Claude Code 自带的分类器和 LiteLLM 的分类器进行了比较。
+
 ## 安装
 
 在 CPA 的管理面板中，从[插件商店](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store)安装 Auto Mode Review。手动安装时，从[最新版本](https://github.com/lrussell887/cpa-plugin-auto-mode-review/releases/latest)中解压适用于你平台的压缩包，或者用 `make` 构建动态库（需要 Go 1.26.10 或更高版本以及 C 编译器）。然后把动态库复制到 CPA 的插件目录。
