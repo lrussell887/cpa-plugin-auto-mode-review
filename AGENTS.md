@@ -79,7 +79,7 @@ Everything but `gofmt` needs a C compiler. CI runs only on a release tag, so run
 
 ## Docs and releases
 
-- `README.md` and `README_CN.md` say the same thing. Change both.
+- `README.md` and `README.zh-CN.md` say the same thing. Change both.
 - A setting lives in `pluginConfig`, `ConfigFields`, and the table in both READMEs. Its default is applied in `configure`, because CPA only displays the one in `ConfigFields`. Keep the description short and the same everywhere. The READMEs can add a note, such as what `""` does.
 - The Go and CPA versions in `go.mod` are the minimums both READMEs name. CPA refuses a plugin whose `pluginabi.SchemaVersion` is higher than its own, so raising the CPA version can shut out users on an older CPA.
 - `THIRD_PARTY_NOTICES` ships in each archive and must cover every linked module and any adapted code. An entry for adapted code has no module in `go.mod`.

@@ -1,6 +1,6 @@
 # cpa-plugin-auto-mode-review
 
-English | [中文](README_CN.md)
+English | [中文](README.zh-CN.md)
 
 A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that provides the server-side classifier for Claude Code's auto mode, so it keeps working with third-party models. A reviewer model of your choice checks tool calls before they run.
 
