@@ -31,7 +31,7 @@ plugins:
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `classifier_model` | 字符串 | `""` | 审查 Claude Code 自动模式下工具调用的模型。留空会关闭审查。 |
+| `classifier_model` | 字符串 | `""` | 审查 Claude Code 自动模式下工具调用的模型。 |
 | `fallback_model` | 字符串 | `""` | 调用审查模型失败时接手审查的模型。 |
 | `reviewer_timeout` | 字符串 | `60s` | 每次调用审查模型的时限。 |
 | `reviewer_max_tries` | 整数 | `5` | 一次审查中每个阶段的最大尝试次数。 |

@@ -29,14 +29,14 @@ plugins:
       classifier_model: "deepseek-v4.1-flash"
 ```
 
-| Field                | Type    | Default  | Description                                                                   |
-| -------------------- | ------- | -------- | ----------------------------------------------------------------------------- |
-| `classifier_model`   | string  | `""`     | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off. |
-| `fallback_model`     | string  | `""`     | Model that takes over a review when a reviewer call fails.                    |
-| `reviewer_timeout`   | string  | `60s`    | Time limit for each reviewer call.                                            |
-| `reviewer_max_tries` | integer | `5`      | Maximum tries for each stage of a review.                                     |
-| `pre_screen_effort`  | string  | `"none"` | Reasoning effort for the pre-screen. `""` sends no effort.                    |
-| `full_review_effort` | string  | `"low"`  | Reasoning effort for the full review. `""` sends no effort.                   |
+| Field                | Type    | Default  | Description                                                 |
+| -------------------- | ------- | -------- | ----------------------------------------------------------- |
+| `classifier_model`   | string  | `""`     | Model that reviews Claude Code auto mode tool calls.        |
+| `fallback_model`     | string  | `""`     | Model that takes over a review when a reviewer call fails.  |
+| `reviewer_timeout`   | string  | `60s`    | Time limit for each reviewer call.                          |
+| `reviewer_max_tries` | integer | `5`      | Maximum tries for each stage of a review.                   |
+| `pre_screen_effort`  | string  | `"none"` | Reasoning effort for the pre-screen. `""` sends no effort.  |
+| `full_review_effort` | string  | `"low"`  | Reasoning effort for the full review. `""` sends no effort. |
 
 Tool calls wait for their review, so a fast model works best. The plugin has been tested with DeepSeek V4.1 Flash, GLM 5.3 Flash, Hy4.1 Flash, Muse Ember 1.1, and Qwen3.8 Flash.
 

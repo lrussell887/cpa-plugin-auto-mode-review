@@ -223,11 +223,11 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "auto-mode-review",
-			Version:          "0.3.0",
+			Version:          "0.3.1",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
-				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
+				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls."},
 				{Name: "fallback_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that takes over a review when a reviewer call fails."},
 				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call."},
 				{Name: "reviewer_max_tries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxTries, Description: "Maximum tries for each stage of a review."},
