@@ -32,6 +32,7 @@ plugins:
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `classifier_model` | 字符串 | `""` | 审查 Claude Code 自动模式下工具调用的模型。留空会关闭审查。 |
+| `fallback_model` | 字符串 | `""` | 调用审查模型失败时接手审查的模型。 |
 | `reviewer_timeout` | 字符串 | `60s` | 每次调用审查模型的时限。 |
 | `reviewer_max_tries` | 整数 | `5` | 一次审查中每个阶段的最大尝试次数。 |
 | `pre_screen_effort` | 字符串 | `"none"` | 预筛（pre-screen）的推理强度。`""` 表示不发送推理强度。 |
@@ -65,9 +66,10 @@ plugins:
 
 **审查失败时**
 
+- 如果设置了 `fallback_model`，对 `classifier_model` 的请求一旦失败或超时，就由 `fallback_model` 完成本次审查的剩余部分。
 - 如果某次回复没有给出某个调用的可用判定，插件会针对该调用再次询问审查模型。
 - 如果仍然没有判定，Claude Code 会拒绝该调用，智能体可以再试一次。
-- 如果 CPA 无法路由到审查模型，会话会继续，但不会有本插件的审查，直到你修正 `classifier_model` 并重启 Claude Code。
+- 如果 CPA 无法路由到你设置的任何一个审查模型，会话会继续，但不会有本插件的审查，直到你解决这个问题并重启 Claude Code。
 
 ## 策略
 

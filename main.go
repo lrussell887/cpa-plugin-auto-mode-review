@@ -87,6 +87,7 @@ var (
 
 type pluginConfig struct {
 	ClassifierModel  string        `yaml:"classifier_model"`
+	FallbackModel    string        `yaml:"fallback_model"`
 	ReviewerTimeout  time.Duration `yaml:"reviewer_timeout"`
 	ReviewerMaxTries int           `yaml:"reviewer_max_tries"`
 	PreScreenEffort  string        `yaml:"pre_screen_effort"`
@@ -200,6 +201,7 @@ func configure(raw []byte) error {
 		return err
 	}
 	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
+	cfg.FallbackModel = strings.TrimSpace(cfg.FallbackModel)
 	if cfg.ReviewerTimeout <= 0 {
 		cfg.ReviewerTimeout = defaultReviewerTimeout
 	}
@@ -226,6 +228,7 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
+				{Name: "fallback_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that takes over a review when a reviewer call fails."},
 				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Time limit for each reviewer call."},
 				{Name: "reviewer_max_tries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxTries, Description: "Maximum tries for each stage of a review."},
 				{Name: "pre_screen_effort", Type: pluginapi.ConfigFieldTypeString, Default: defaultPreScreenEffort, Description: "Reasoning effort for the pre-screen."},

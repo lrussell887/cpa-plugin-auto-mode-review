@@ -32,6 +32,7 @@ plugins:
 | Field                | Type    | Default  | Description                                                                   |
 | -------------------- | ------- | -------- | ----------------------------------------------------------------------------- |
 | `classifier_model`   | string  | `""`     | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off. |
+| `fallback_model`     | string  | `""`     | Model that takes over a review when a reviewer call fails.                    |
 | `reviewer_timeout`   | string  | `60s`    | Time limit for each reviewer call.                                            |
 | `reviewer_max_tries` | integer | `5`      | Maximum tries for each stage of a review.                                     |
 | `pre_screen_effort`  | string  | `"none"` | Reasoning effort for the pre-screen. `""` sends no effort.                    |
@@ -65,9 +66,10 @@ Most of the agent's own text and command output is left out, and neither can app
 
 **When a review fails**
 
+- If you set `fallback_model`, it does the rest of a review once a request to `classifier_model` fails or times out.
 - If a reply leaves a call without a usable verdict, the reviewer is asked again for that call.
 - If there is still no verdict, Claude Code denies the call and the agent can try again.
-- If CPA cannot route the reviewer model, the session goes on without the plugin's reviews until you fix `classifier_model` and restart Claude Code.
+- If CPA cannot route any reviewer model you set, the session goes on without the plugin's reviews until you fix that and restart Claude Code.
 
 ## Policy
 

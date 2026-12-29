@@ -38,6 +38,7 @@ type reviewerVerdict struct {
 // review holds what the review of one request needs. The response adds calls and callbackID.
 type review struct {
 	cfg        *pluginConfig
+	model      string              // classifier_model, or fallback_model once a request has failed
 	messages   []map[string]string // the policy, then CLAUDE.md when the session has one
 	transcript string
 	forwarded  string // user turns from the parent session, in a subagent's review
@@ -75,7 +76,7 @@ func newReview(originalRequest []byte, headers http.Header) *review {
 			claudeMd = strings.ReplaceAll(claudeMd, "</user_claude_md", `<\/user_claude_md`)
 			messages = append(messages, map[string]string{"role": "user", "content": claudeMdFraming + "\n\n<user_claude_md>" + claudeMd + "</user_claude_md>"})
 		}
-		return &review{cfg: cfg, messages: messages, transcript: transcript, forwarded: forwarded, context: renderContext(entry.ClassifierContext)}
+		return &review{cfg: cfg, model: cfg.ClassifierModel, messages: messages, transcript: transcript, forwarded: forwarded, context: renderContext(entry.ClassifierContext)}
 	}
 	return nil
 }
@@ -107,7 +108,7 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	return encode([]any{map[string]any{"type": "dangerous_tool_use", "status": status}})
 }
 
-// judge adds a verdict for every pending call. It returns false when CPA cannot route the reviewer model.
+// judge adds a verdict for every pending call. It returns false when CPA cannot route any reviewer model.
 func (r *review) judge(pending []*toolUse, verdicts map[string]verdict) bool {
 	// The pre-screen can only allow, never block.
 	screened, reason := r.collect(pending, false)
@@ -128,7 +129,7 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict) bool {
 		reviewed, reason = r.collect(pending, true)
 	}
 	// Past the pre-screen, an unroutable model fails this review and not the session.
-	if reason == "" || reason == "unsupported" {
+	if reason == "" || reason == "unsupported" || reason == "canceled" {
 		reason = "error"
 	}
 	for _, use := range pending {
@@ -142,7 +143,7 @@ func (r *review) judge(pending []*toolUse, verdicts map[string]verdict) bool {
 }
 
 // collect asks one stage for a usable verdict on every call. It returns the verdicts by id and why it stopped early, if it
-// did. Retrying any error but a timeout is up to CPA.
+// did. Retrying the same model after any error but a timeout is up to CPA.
 func (r *review) collect(uses []*toolUse, full bool) (map[string]reviewerVerdict, string) {
 	prompt, effort := preScreenPrompt, r.cfg.PreScreenEffort
 	if full {
@@ -152,12 +153,21 @@ func (r *review) collect(uses []*toolUse, full bool) (map[string]reviewerVerdict
 	uses = slices.Clone(uses)
 	request := prompt
 	var replies map[string]reviewerVerdict
-	var text, reason string
+	var text, reason, failed string
 	for try := 0; try < r.cfg.ReviewerMaxTries && len(uses) > 0; try++ {
 		replies, text, reason = r.ask(uses, full, request, effort)
+		// Nothing cancels a further call once the client is gone, so a canceled request does not go to the fallback.
+		if fallback := r.cfg.FallbackModel; reason != "" && reason != "canceled" && fallback != "" && r.model != fallback {
+			r.model, failed = fallback, reason
+			continue
+		}
 		// The full review reasons before it answers, so its first request gets a second try after a timeout.
 		if reason == "timeout" && full && try == 0 {
 			continue
+		}
+		// An unroutable fallback alone must not turn reviews off, so the first failure stands.
+		if reason == "unsupported" && failed != "" {
+			reason = failed
 		}
 		if reason != "" {
 			break
@@ -189,11 +199,11 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 		body []byte
 		err  error
 	}
-	body := r.requestBody(uses, prompt, effort)
+	model, body := r.model, r.requestBody(uses, prompt, effort)
 	// The plugin cannot cancel a model call, so the buffer lets one that outlives its timeout end on its own.
 	done := make(chan outcome, 1)
 	go func() {
-		reply, err := r.call(body)
+		reply, err := r.call(model, body)
 		done <- outcome{reply, err}
 	}()
 	var o outcome
@@ -222,7 +232,7 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 
 // CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
 func (r *review) logWarning(message string, err error, reply []byte) {
-	fields := map[string]any{"model": r.cfg.ClassifierModel}
+	fields := map[string]any{"model": r.model}
 	if hostErr, ok := errors.AsType[*pluginabi.Error](err); ok {
 		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
 	}
@@ -250,7 +260,7 @@ func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	}
 	b.WriteString("</transcript>\n" + r.forwarded + "\nSession context: " + r.context + "\n\n" + prompt)
 	request := map[string]any{
-		"model":      r.cfg.ClassifierModel,
+		"model":      r.model,
 		"messages":   append(slices.Clone(r.messages), map[string]string{"role": "user", "content": b.String()}),
 		"max_tokens": reviewerMaxTokens,
 	}
@@ -260,11 +270,11 @@ func (r *review) requestBody(uses []*toolUse, prompt, effort string) []byte {
 	return []byte(encode(request))
 }
 
-func (r *review) call(body []byte) ([]byte, error) {
+func (r *review) call(model string, body []byte) ([]byte, error) {
 	raw, err := callHost(pluginabi.MethodHostModelExecute, struct {
 		pluginapi.HostModelExecutionRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
-	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, r.callbackID})
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: model, Body: body}, r.callbackID})
 	if err != nil {
 		return nil, err
 	}
@@ -402,6 +412,9 @@ func errorReason(status int, text, code string) string {
 		return "refused"
 	case status == 408 || status == 504 || status == 524:
 		return "timeout"
+	case status == 499:
+		// CPA returns 499 once the client is gone.
+		return "canceled"
 	}
 	return "error"
 }

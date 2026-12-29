@@ -27,15 +27,16 @@ Everything but `gofmt` needs a C compiler. CI runs only on a release tag, so run
 
 ## Scope
 
-- The plugin adds to CPA and does not repeat what CPA does. Routing, credentials, failover, and retries after a provider error belong to CPA. The one exception is the first request of a full review, which is tried once more after a timeout.
+- The plugin adds to CPA and does not repeat what CPA does. Routing, credentials, failover, and retries after a provider error belong to CPA, with two exceptions. The first request of a full review is tried once more after a timeout. A failed reviewer request goes to `fallback_model` when one is set, because CPA fails over only between the providers of one model name and never sees a reviewer timeout.
 - Each stage asks about all the calls it has to judge in one request. Do not split them into a request per call.
+- Every reviewer request counts toward `reviewer_max_tries`, including the second try after a timeout and a request to the fallback.
 
 ## Verdicts
 
 - Fail closed. A call that needs a review and gets no usable verdict is `unavailable`, never allowed.
 - The pre-screen can clear a call but never block one.
 - An allow does not count when the reply was cut off or refused, but a block still does. A call that one reply both allows and blocks gets no verdict from it. In the pre-screen, prose around the JSON voids an allow too.
-- `unsupported` turns reviews off for the rest of the session. Return it only when CPA cannot route the reviewer model at the pre-screen.
+- `unsupported` turns reviews off for the rest of the session. Return it only when CPA cannot route any reviewer model at the pre-screen.
 - Each stage reads only its own kind of entry, a flag in the pre-screen and an object in the full review. Do not add parsing for another shape that some model returns. If the instruction is unclear about the shape, fix the instruction.
 - Leave the repair of malformed JSON to `jsonrepair`. The parser only finds the verdicts object and cuts away the text around it.
 - Whole and streamed responses must get the same verdicts. Change both paths in `intercept.go` together, and test them in `TestBothEntryPointsGiveTheSameVerdicts`.

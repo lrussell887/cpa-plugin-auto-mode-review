@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,10 +21,14 @@ func sameApartFromResults(t *testing.T, served []byte, original map[string]any) 
 
 var unroutable = reviewerScript{err: hostError(400, `{"error":{"message":"unknown provider for model reviewer","type":"invalid_request_error","code":"model_not_found","param":"model"}}`)}
 
+var withFallback = map[string]any{"classifier_model": "reviewer", "fallback_model": "fallback", "reviewer_timeout": "50ms"}
+
 func TestAnUnroutableReviewerModelAnswersUnsupported(t *testing.T) {
-	_, body := intercept(t, withReviewer, nil, reviewRequest(t, turn("user", "list the files")), claudeResponse("tool_use", lsCall), unroutable)
-	if results := resultsIn(t, body); len(results) != 1 || results[0].Status.Type != "unsupported" || results[0].Status.ToolUses != nil {
-		t.Fatalf("safeguard_results = %s, want one unsupported", mustJSON(t, results))
+	for _, settings := range []map[string]any{withReviewer, withFallback} {
+		_, body := intercept(t, settings, nil, reviewRequest(t, turn("user", "list the files")), claudeResponse("tool_use", lsCall), unroutable)
+		if results := resultsIn(t, body); len(results) != 1 || results[0].Status.Type != "unsupported" || results[0].Status.ToolUses != nil {
+			t.Fatalf("safeguard_results with %v = %s, want one unsupported", settings, mustJSON(t, results))
+		}
 	}
 }
 
@@ -123,6 +128,40 @@ func TestReviewerTimeoutAndMaxTries(t *testing.T) {
 			wantVerdicts(t, resultsIn(t, body), map[string]toolVerdict{"call_ls": tc.want})
 			if len(fake.requests) != tc.calls {
 				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
+			}
+		})
+	}
+}
+
+func TestFallbackModelTakesOverWhenARequestFails(t *testing.T) {
+	down, gone := reviewerScript{err: hostError(502, "Bad gateway")}, reviewerScript{err: hostError(499, "context canceled")}
+	silent, doubt, allow := reviewerScript{silent: true}, answer(t, lsFlagged), answer(t, lsAllowed)
+	cases := []struct {
+		name    string
+		tries   int // reviewer_max_tries, where 0 is the default
+		scripts []reviewerScript
+		want    toolVerdict
+		models  []string // the model each request went to
+	}{
+		{"the fallback does the rest of the review", 0, []reviewerScript{down, doubt, allow}, allowed, []string{"reviewer", "fallback", "fallback"}},
+		{"an unroutable model counts as a failure", 0, []reviewerScript{unroutable, doubt, allow}, allowed, []string{"reviewer", "fallback", "fallback"}},
+		{"an unroutable fallback does not turn reviews off", 0, []reviewerScript{down, unroutable}, failed("error"), []string{"reviewer", "fallback"}},
+		{"a stalled full review's second try goes to the fallback", 0, []reviewerScript{doubt, silent}, failed("timeout"), []string{"reviewer", "reviewer", "fallback"}},
+		{"the fallback counts as a try", 1, []reviewerScript{down, allow}, failed("error"), []string{"reviewer"}},
+		{"a canceled request ends the review", 0, []reviewerScript{gone}, failed("error"), []string{"reviewer"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := maps.Clone(withFallback)
+			settings["reviewer_max_tries"] = tc.tries
+			fake, body := intercept(t, settings, nil, reviewRequest(t, turn("user", "list")), claudeResponse("tool_use", lsCall), tc.scripts...)
+			wantVerdicts(t, resultsIn(t, body), map[string]toolVerdict{"call_ls": tc.want})
+			var models []string
+			for _, request := range fake.requests {
+				models = append(models, request.Model)
+			}
+			if !reflect.DeepEqual(models, tc.models) {
+				t.Fatalf("models asked = %v, want %v", models, tc.models)
 			}
 		})
 	}
