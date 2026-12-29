@@ -22,7 +22,8 @@ jobs:
           - { goos: linux, goarch: amd64, runner: ubuntu-22.04, ext: so }
           - { goos: linux, goarch: arm64, runner: ubuntu-22.04-arm, ext: so }
           - { goos: darwin, goarch: amd64, runner: macos-15-intel, ext: dylib }
-          - { goos: darwin, goarch: arm64, runner: macos-15, ext: dylib }
+          # The arm64 macOS runners are often out of capacity, so the Intel one cross-compiles this.
+          - { goos: darwin, goarch: arm64, runner: macos-15-intel, ext: dylib }
           - { goos: windows, goarch: amd64, runner: windows-2025, ext: dll, msystem: CLANG64, toolchain: mingw-w64-clang-x86_64-clang }
           - { goos: windows, goarch: arm64, runner: windows-11-arm, ext: dll, msystem: CLANGARM64, toolchain: mingw-w64-clang-aarch64-clang }
     steps:
@@ -52,7 +53,7 @@ jobs:
           # The race detector does not support windows/arm64.
           [ "$(go env GOOS)/$(go env GOARCH)" = windows/arm64 ] || set -- "$@" -race
           go test "$@" ./...
-          make "PLUGIN_EXT=${{ matrix.ext }}"
+          make "PLUGIN_EXT=${{ matrix.ext }}" "GOARCH=${{ matrix.goarch }}"
           mkdir -p dist
           zip -X -q "dist/auto-mode-review_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" \
             "auto-mode-review.${{ matrix.ext }}" LICENSE THIRD_PARTY_NOTICES
