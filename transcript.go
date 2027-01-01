@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -74,8 +76,8 @@ func renderContext(raw json.RawMessage) string {
 	return encode(selected)
 }
 
-// renderTranscript keeps the user's words, the agent's calls, and notices, and returns CLAUDE.md and the forwarded turns
-// apart from them. Assistant prose and every other tool result are dropped, so neither can argue with the reviewer.
+// renderTranscript keeps the user's words, prose they replied to, the agent's calls, and notices, and returns CLAUDE.md
+// and the forwarded turns apart. Other prose and tool results are dropped, so neither can argue with the reviewer.
 func renderTranscript(messages []claudeMessage, classifierContext json.RawMessage, fromAgent bool) (transcript, claudeMd, forwardedTurns string) {
 	var session struct {
 		RefusedCalls    []string                                  `json:"refused_calls"`
@@ -97,9 +99,14 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 	}
 	// Claude Code copies the parent session's user turns into a subagent's request as reminders with an id.
 	forwarded := map[string]string{}
+	// It also lists each message typed in reply to the agent's text.
+	replies := map[string]bool{}
 	for _, reminder := range session.SystemReminders {
-		if reminder.Provenance == "forwarded_turn" {
+		switch reminder.Provenance {
+		case "forwarded_turn":
 			forwarded[`<system-reminder id="`+reminder.ID+`">`] = reminder.Author
+		case "human_reply":
+			replies[reminder.ID] = true
 		}
 	}
 	total, seen := map[userText]int{}, map[userText]int{}
@@ -122,6 +129,7 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 	listed := session.TextProvenance.Instructions
 	questions := map[string]bool{}
 	lastCall = ""
+	prose := ""
 	previous := ""
 	// Outside a fork, a subagent's first text that is not a reminder is its task, written on the user's behalf.
 	isTask := fromAgent
@@ -167,9 +175,14 @@ func renderTranscript(messages []claudeMessage, classifierContext json.RawMessag
 				if typed, ok := strings.CutPrefix(body, midTurnOpening); ok {
 					body, _, _ = strings.Cut(typed, midTurnEnding)
 				}
+				if replies[replyID(lastCall, prose, block.Text)] {
+					b.WriteString(line(map[string]any{"assistant": prose}))
+				}
 				b.WriteString(line(map[string]any{"user": body}))
 			case message.Role == "user" && questions[block.ToolUseID] && !block.IsError:
 				b.WriteString(line(map[string]any{"user": answerNote + contentText(block.Content)}))
+			case message.Role == "assistant" && block.Type == "text":
+				prose = proseEnd(block.Text)
 			case message.Role == "assistant" && block.Type == "tool_use":
 				lastCall = block.ID
 				questions[block.ID] = block.Name == "AskUserQuestion"
@@ -200,6 +213,19 @@ func (t userText) provenanceID(earlier, total int) string {
 	return fmt.Sprintf("%x", sum[:16])
 }
 
+// replyID is how system_reminders names a reply, by the call and the prose before it.
+func replyID(lastCall, prose, reply string) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s%d:%s%s", len(lastCall), lastCall, len(prose), prose, strings.TrimRightFunc(reply, unicode.IsSpace)))
+	return fmt.Sprintf("%x", sum[:16])
+}
+
+// proseEnd cuts prose to its last 2000 UTF-16 units, as Claude Code does before hashing it. If the cut splits a
+// character, the half that is left decodes to U+FFFD and is dropped.
+func proseEnd(text string) string {
+	units := utf16.Encode([]rune(text))
+	return strings.TrimPrefix(string(utf16.Decode(units[max(0, len(units)-2000):])), "\uFFFD")
+}
+
 // contentBlocks reads a message's content, which is a string or a list of blocks.
 func contentBlocks(content json.RawMessage) []contentBlock {
 	var text string
@@ -225,7 +251,7 @@ func line(entry map[string]any) string {
 }
 
 // No real tool has such a name: a key of the other entries, or one with a character outside [A-Za-z0-9_-].
-var notAToolName = regexp.MustCompile(`(?i)^(user|id)$|[^\w-]`)
+var notAToolName = regexp.MustCompile(`(?i)^(user|assistant|id)$|[^\w-]`)
 
 // callEntry brackets a name no real tool has, because the agent can make one up that passes for the user's words.
 func callEntry(name string, input json.RawMessage) map[string]any {
