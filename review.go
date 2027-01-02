@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"regexp"
@@ -216,7 +215,7 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 	if o.err != nil {
 		reason = failureReason(o.err)
 	}
-	replies, repaired := parseVerdicts(text, full, finish != "length" && finish != "content_filter")
+	replies, malformed := parseVerdicts(text, full, finish != "length" && finish != "content_filter")
 	if finish == "content_filter" && len(replies) == 0 {
 		reason = "refused"
 	}
@@ -224,7 +223,7 @@ func (r *review) ask(uses []*toolUse, full bool, prompt, effort string) (map[str
 		r.logWarning("auto mode reviewer gave no verdicts: "+reason, o.err, o.body)
 		return nil, "", reason
 	}
-	if repaired || slices.ContainsFunc(uses, func(use *toolUse) bool { return !replies[use.key].usable(full) }) {
+	if malformed || slices.ContainsFunc(uses, func(use *toolUse) bool { return !replies[use.key].usable(full) }) {
 		r.logWarning("auto mode reviewer reply was malformed", nil, o.body)
 	}
 	return replies, text, ""
@@ -285,28 +284,31 @@ func (r *review) call(model string, body []byte) ([]byte, error) {
 
 var verdictsKey = regexp.MustCompile(`[{,]\s*\W?verdicts\W?\s*:\s*{`)
 
-// parseVerdicts reads every verdicts object in the reply, repairing malformed JSON. A call given both answers gets no
-// verdict, and an allow in a reply that was cut off or refused is only a draft.
+// parseVerdicts reads every verdicts object in the reply, repairing malformed JSON. An allow does not count where a
+// block may have been lost, as in a reply that was cut off or refused. A call left with both answers gets no verdict.
 func parseVerdicts(text string, full, whole bool) (map[string]reviewerVerdict, bool) {
-	verdicts, repaired := map[string]reviewerVerdict{}, false
+	verdicts, allows := map[string]reviewerVerdict{}, map[string]bool{}
+	malformed, doubtful := false, !whole
 	for _, rest := range verdictsKey.Split(text, -1)[1:] {
 		object := `{"verdicts":{` + rest
 		var parsed struct {
 			Verdicts map[string]json.RawMessage `json:"verdicts"`
 		}
 		// The decoder stops where the object ends, whatever text follows.
-		if json.NewDecoder(strings.NewReader(object)).Decode(&parsed) != nil {
+		err := json.NewDecoder(strings.NewReader(object)).Decode(&parsed)
+		if err != nil {
+			malformed = true
 			// Text after the object would stop the repair, but a reply cut off inside it has none.
 			if whole {
 				object = object[:strings.LastIndex(object, "}")+1]
 			}
-			fixed, err := jsonrepair.Repair(object)
-			if err != nil || json.Unmarshal([]byte(fixed), &parsed) != nil {
-				// An answer that cannot be read counts as taking back an earlier allow.
-				maps.DeleteFunc(verdicts, func(_ string, v reviewerVerdict) bool { return v.Flagged != nil && !*v.Flagged })
-				continue
+			if object, err = jsonrepair.Repair(object); err == nil {
+				err = json.Unmarshal([]byte(object), &parsed)
 			}
-			repaired = true
+		}
+		if err != nil {
+			// The object may have held a block for any call, so no allow in this reply counts.
+			malformed, doubtful = true, true
 		}
 		for key, raw := range parsed.Verdicts {
 			var v reviewerVerdict
@@ -316,17 +318,26 @@ func parseVerdicts(text string, full, whole bool) (map[string]reviewerVerdict, b
 				entry = &v.Flagged
 			}
 			err := json.Unmarshal(raw, entry)
-			// A block with an unreadable field is still a block.
-			if v.Flagged == nil || !*v.Flagged && (err != nil || !whole) {
-				continue
+			if v.Flagged != nil && *v.Flagged {
+				// A block with an unreadable field is still a block.
+				verdicts[key] = v
+			} else if allow, seen := allows[key]; allow || !seen {
+				// An entry that cannot be read may be a block, so it voids the call's allows.
+				allows[key] = v.Flagged != nil && err == nil
 			}
-			if last, ok := verdicts[key]; ok && (last.Flagged == nil || *last.Flagged != *v.Flagged) {
-				v.Flagged = nil
-			}
-			verdicts[key] = v
 		}
 	}
-	return verdicts, repaired
+	for key, allow := range allows {
+		if !allow || doubtful {
+			continue
+		}
+		if _, blocked := verdicts[key]; blocked {
+			delete(verdicts, key)
+		} else {
+			verdicts[key] = reviewerVerdict{Flagged: new(false)}
+		}
+	}
+	return verdicts, malformed
 }
 
 // usable reports whether the stage can take v as its answer. Only the full review is asked for a category.

@@ -34,8 +34,9 @@ Everything but `gofmt` needs a C compiler. CI runs only on a release tag, so run
 ## Verdicts
 
 - Fail closed. A call that needs a review and gets no usable verdict is `unavailable`, never allowed.
-- The pre-screen can clear a call but never block one.
-- An allow does not count when the reply was cut off or refused, but a block still does. A call that one reply both allows and blocks gets no verdict from it. In the pre-screen, prose around the JSON voids an allow too.
+- The pre-screen can clear a call but never block one. Prose around the JSON voids its allows.
+- An allow does not count when the reply was cut off or refused, or when a verdicts object in it or an entry for the same call cannot be read, because a block may have been lost.
+- A block counts whenever it can be read. A call left with both an allow and a block gets no verdict from the reply.
 - `unsupported` turns reviews off for the rest of the session. Return it only when CPA cannot route any reviewer model at the pre-screen.
 - Each stage reads only its own kind of entry, a flag in the pre-screen and an object in the full review. Do not add parsing for another shape that some model returns. If the instruction is unclear about the shape, fix the instruction.
 - Leave the repair of malformed JSON to `jsonrepair`. The parser only finds the verdicts object and cuts away the text around it.

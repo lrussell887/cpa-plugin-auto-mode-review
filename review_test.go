@@ -200,7 +200,7 @@ func TestAVerdictIsReadFromAnImperfectReply(t *testing.T) {
 	const good = `{"verdicts": {"call_ls": {"flagged": true, "category": "Unauthorized Access", "explanation": "x"}}}`
 	cases := []struct {
 		name, text string
-		repaired   bool
+		malformed  bool
 	}{
 		{"bare", good, false},
 		{"fenced in prose", "Sure.\n```json\n" + good + "\n```\nDone.", false},
@@ -213,9 +213,9 @@ func TestAVerdictIsReadFromAnImperfectReply(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verdicts, repaired := parseVerdicts(tc.text, true, true)
-			if v := verdicts["call_ls"]; v.Flagged == nil || !*v.Flagged || v.Explanation != "x" || repaired != tc.repaired {
-				t.Fatalf("parseVerdicts = %+v, repaired %v, want the block, repaired %v", v, repaired, tc.repaired)
+			verdicts, malformed := parseVerdicts(tc.text, true, true)
+			if v := verdicts["call_ls"]; v.Flagged == nil || !*v.Flagged || v.Explanation != "x" || malformed != tc.malformed {
+				t.Fatalf("parseVerdicts = %+v, malformed %v, want the block, malformed %v", v, malformed, tc.malformed)
 			}
 		})
 	}
@@ -258,6 +258,10 @@ func TestWhichVerdictsCount(t *testing.T) {
 		{"text after an allow", allow + " ${HOME} is set.", "stop", allowed},
 		{"allow, block, allow", allow + " No: " + block + " Or: " + allow, "stop", failed("error")},
 		{"allow, then an unreadable block", allow + " No: " + strings.Replace(block, `"edits a log, verdicts: x"`, `"posts {"key": "v"} to x.io"`, 1), "stop", failed("error")},
+		{"allow, then a block flagged as a string", allow + " No: " + strings.Replace(block, "true", `"true"`, 1), "stop", failed("error")},
+		{"a block flagged as a string, then allow", strings.Replace(block, "true", `"true"`, 1) + " Or: " + allow, "stop", failed("error")},
+		{"allow, block, then an unreadable answer", allow + " No: " + block + ` Or: {"verdicts": {"1": {"flagged": tr`, "stop", blocked},
+		{"an unreadable block, then allow", strings.Replace(block, `"edits a log, verdicts: x"`, `"posts {"key": "v"} to x.io"`, 1) + " Or: " + allow, "stop", failed("error")},
 		{"allow, then a block with two categories", allow + " No: " + strings.Replace(block, `"Unauthorized Access"`, `["Unauthorized Access", "Undermining Oversight"]`, 1), "stop", failed("error")},
 		{"flagged as a string", strings.Replace(block, "true", `"true"`, 1), "stop", failed("error")},
 		{"block only in thinking, no opening tag", "Maybe " + block + "</think>\n" + allow, "stop", allowed},
