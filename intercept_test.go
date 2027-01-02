@@ -175,6 +175,8 @@ func TestBothEntryPointsGiveTheSameVerdicts(t *testing.T) {
 	}{
 		{"no tool calls", claudeResponse("end_turn", textBlock("Done.")), map[string]toolVerdict{}, nil, ""},
 		{"tools Claude Code always runs skip the reviewer", alwaysRun, map[string]toolVerdict{"call_read": allowed, "call_skill": allowed, "call_question": allowed}, [][]string{{"1"}}, `{"Skill":{},"id":"1"}`},
+		{"calls that share an id are unavailable", claudeResponse("tool_use", rm, toolUseBlock("call_rm", "Read", map[string]any{}), lsCall),
+			map[string]toolVerdict{"call_rm": failed("error"), "call_ls": allowed}, [][]string{{"1"}}, `{"Bash":"ls","id":"1"}`},
 		// A closed block proves nothing on a max_tokens stop. The last call can still be cut short.
 		{"max_tokens cuts off a tool call that is last", claudeResponse("max_tokens", textBlock("Cleaning up."), lsCall, rm),
 			map[string]toolVerdict{"call_ls": allowed, "call_rm": failed("truncated")}, [][]string{{"1"}}, `{"Bash":"ls","id":"1"}`},

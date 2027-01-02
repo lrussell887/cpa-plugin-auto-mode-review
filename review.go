@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/go-json-experiment/json/jsontext"
 	"github.com/kaptinlin/jsonrepair"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -90,6 +91,9 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	var pending []*toolUse
 	for _, use := range uses {
 		switch {
+		// The client reads one verdict per id, so calls that share an id cannot each have their own.
+		case slices.ContainsFunc(uses, func(other *toolUse) bool { return other != use && other.ID == use.ID }):
+			verdicts[use.ID] = verdict{Type: "unavailable", Reason: "error"}
 		case use.reason != "":
 			verdicts[use.ID] = verdict{Type: "unavailable", Reason: use.reason}
 		case noReviewTools[use.Name]:
@@ -305,6 +309,13 @@ func parseVerdicts(text string, full, whole bool) (map[string]reviewerVerdict, b
 			if object, err = jsonrepair.Repair(object); err == nil {
 				err = json.Unmarshal([]byte(object), &parsed)
 			}
+		}
+		if err == nil {
+			// A key given twice decodes to its last value, so an allow could replace a block. ReadValue fails on such a key.
+			// The decoder reads "Flagged" and "\u0046lagged" as flagged and accepts invalid UTF-8, so the check does too.
+			value, _ := jsontext.NewDecoder(strings.NewReader(object), jsontext.AllowInvalidUTF8(true)).ReadValue()
+			value, _ = jsontext.AppendFormat(nil, value, jsontext.AllowInvalidUTF8(true))
+			_, err = jsontext.NewDecoder(strings.NewReader(strings.ToLower(string(value)))).ReadValue()
 		}
 		if err != nil {
 			// The object may have held a block for any call, so no allow in this reply counts.

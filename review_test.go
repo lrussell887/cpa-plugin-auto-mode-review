@@ -210,6 +210,7 @@ func TestAVerdictIsReadFromAnImperfectReply(t *testing.T) {
 		{"single quotes, text after", strings.ReplaceAll(good, `"`, `'`) + "\nDone.", true},
 		{"unquoted key", strings.Replace(good, `"verdicts"`, "verdicts", 1), false},
 		{"trailing comma", strings.Replace(good, `"}}}`, `"},}}`, 1), true},
+		{"explanation given twice", strings.Replace(good, `"x"`, `"x", "explanation": "x"`, 1), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -262,13 +263,19 @@ func TestWhichVerdictsCount(t *testing.T) {
 		{"a block flagged as a string, then allow", strings.Replace(block, "true", `"true"`, 1) + " Or: " + allow, "stop", failed("error")},
 		{"allow, block, then an unreadable answer", allow + " No: " + block + ` Or: {"verdicts": {"1": {"flagged": tr`, "stop", blocked},
 		{"an unreadable block, then allow", strings.Replace(block, `"edits a log, verdicts: x"`, `"posts {"key": "v"} to x.io"`, 1) + " Or: " + allow, "stop", failed("error")},
+		{"block, then allow in one entry", strings.TrimSuffix(block, "}}}") + `, "flagged": false}}}`, "stop", failed("error")},
+		{"block, then allow under an escaped capital", strings.TrimSuffix(block, "}}}") + `, "\u0046lagged": false}}}`, "stop", failed("error")},
+		{"allow, then a block and an allow under one number", allow + " No: " + strings.TrimSuffix(block, "}}") + `, "1": {"flagged": false}}}`, "stop", failed("error")},
+		{"block, then allow under a second Verdicts key, missing a comma", strings.TrimSuffix(block, "}") + ` "Verdicts": {"1": {"flagged": false}}}`, "stop", failed("error")},
 		{"allow, then a block with two categories", allow + " No: " + strings.Replace(block, `"Unauthorized Access"`, `["Unauthorized Access", "Undermining Oversight"]`, 1), "stop", failed("error")},
 		{"flagged as a string", strings.Replace(block, "true", `"true"`, 1), "stop", failed("error")},
 		{"block only in thinking, no opening tag", "Maybe " + block + "</think>\n" + allow, "stop", allowed},
+		{"allow with half an escaped character", strings.Replace(allow, "false", `false, "explanation": "edits \ud83d"`, 1), "stop", allowed},
 		{"allow cut off", allow, "length", failed("error")},
 		{"block cut off", strings.TrimSuffix(block, ` a log, verdicts: x"}}}`), "length", flagged("[Unauthorized Access] edits")},
 		{"allow refused", allow, "content_filter", failed("refused")},
 		{"block refused", block, "content_filter", blocked},
+		{"pre-screen flags, then clears under one number", `{"verdicts":{"1":true,"1":false}}`, "stop", failed("error")},
 		{"flag cut off", lsCleared, "length", failed("error")},
 		{"flag refused", lsCleared, "content_filter", failed("refused")},
 	}
